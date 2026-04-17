@@ -24,6 +24,8 @@ This starts two processes concurrently:
 
 Open `http://localhost:5173` in your browser.
 
+> **Cannot GET /?** You opened the backend port (`3737`). That port only serves the WebSocket and `/health`. The UI lives on Vite at **`http://localhost:5173`**.
+
 ## What it renders
 
 For each top-level collection found under `../data/` (e.g. `tasks`, `projects`, `team`, `memories`, `sessions`, `task_queue`, `users`), the dashboard shows a section with every document's ID and its raw JSON. Subcollections (e.g. `tasks/{id}/notes`) render nested inside their parent document.

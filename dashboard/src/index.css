@@ -2,7 +2,7 @@
 
 body {
   margin: 0;
-  padding: 2rem;
+  padding: 1rem;
   font-family: system-ui, -apple-system, sans-serif;
   background: #fafafa;
   color: #222;
@@ -10,10 +10,12 @@ body {
 
 header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 1rem;
-  margin-bottom: 2rem;
-  padding-bottom: 1rem;
+  row-gap: 0.25rem;
+  margin-bottom: 1.25rem;
+  padding-bottom: 0.75rem;
   border-bottom: 1px solid #e0e0e0;
 }
 
@@ -45,7 +47,7 @@ h1 {
 }
 
 .collection {
-  margin-bottom: 2rem;
+  margin-bottom: 1.25rem;
 }
 
 .collection.nested {
@@ -101,4 +103,13 @@ code {
   padding: 0 0.25rem;
   border-radius: 3px;
   font-size: 0.85em;
+}
+
+@media (min-width: 640px) {
+  body { padding: 2rem; }
+  header {
+    margin-bottom: 2rem;
+    padding-bottom: 1rem;
+  }
+  .collection { margin-bottom: 2rem; }
 }

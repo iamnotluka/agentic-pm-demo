@@ -73,6 +73,7 @@ chokidar
   .on("unlink", (p) => handleFileEvent("unlink", p));
 
 server.listen(PORT, () => {
-  console.log(`Dashboard server  http://localhost:${PORT}`);
-  console.log(`Watching          ${DATA_DIR}`);
+  console.log(`Dashboard API (ws)   http://localhost:${PORT}   <-- backend, not the UI`);
+  console.log(`Open the UI at       http://localhost:5173`);
+  console.log(`Watching             ${DATA_DIR}`);
 });
