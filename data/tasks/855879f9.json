@@ -1,7 +1,7 @@
 {
   "title": "Step One",
   "description": "Add a whiteboard scanner using vision and structured extraction — pass images into Claude with two schemas to force structured output and write results to Faster Docs.",
-  "status": "todo",
+  "status": "in_progress",
   "priority": "medium",
   "project_id": "Project 3",
   "tags": [
@@ -9,5 +9,5 @@
     "structured-extraction"
   ],
   "created_at": "2026-04-17T02:54:50.105Z",
-  "updated_at": "2026-04-17T02:55:22.852Z"
+  "updated_at": "2026-04-17T02:58:45.684Z"
 }

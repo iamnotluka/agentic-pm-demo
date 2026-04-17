@@ -51,7 +51,7 @@ You: Anything else I should know?
 
 Bot: Just finished the standup draft. Here it is:
      ──────────────────────────────
-     📊 Standup — 2026-04-17
+     Standup — 2026-04-17
      Done yesterday: OAuth UX flows (Carol)
      In progress: OAuth callback (Alice, ships today)
      Blocked: none
@@ -1343,7 +1343,7 @@ const ROLE_PROMPT =
   "Your job is to extract EVERY actionable task visible. For each task, look for:\n" +
   "- Assignees: names written next to or under the task\n" +
   "- Deadlines: dates, days of the week, or urgency words (urgent, ASAP)\n" +
-  "- Priority signals: stars (⭐), underlines, exclamation marks, red color, ALL CAPS\n" +
+  "- Priority signals: stars, underlines, exclamation marks, red color, ALL CAPS\n" +
   "- Tags: column headers, color groups, or categories\n" +
   "- Context: supporting text or arrows connecting tasks\n\n" +
   "Before extracting, think step by step about what you see: layout, groupings, " +
@@ -1399,12 +1399,15 @@ export async function extractFromText(description: string): Promise<ExtractionRe
 }
 ```
 
-### Step 3: Write extracted tasks to the document store
+### Step 3: Hand extracted tasks off to Project 1's task creator
+
+Don't re-write the task-persistence logic here. Project 1 already has `createTask` and `addNoteToTask` — reuse them, the same way Project 2 reused Project 1's tools. If you later add validation or instrumentation to `createTask`, Project 3's batch import gets it for free.
 
 ```typescript
 // project-3/main.ts
 import { db } from "../shared/store";
 import type { Task } from "../shared/types";
+import { createTask, addNoteToTask } from "../project-1/tasks";
 import { extractFromText, extractFromImage } from "./extract";
 
 async function importFromArtifact(description: string) {
@@ -1419,33 +1422,27 @@ async function importFromArtifact(description: string) {
   if (result.caveats) console.log(`Caveats: ${result.caveats}`);
   console.log(`\nExtracted ${result.tasks.length} tasks:\n`);
 
-  const tasks = db.collection<Task>("tasks");
-  const now = new Date().toISOString();
-
   for (const task of result.tasks) {
-    const ref = await tasks.add({
+    const created = await createTask({
       title: task.title,
       description: task.description,
-      status: "todo",
-      priority: task.priority ?? "medium",
+      priority: task.priority,
       due_date: task.due_date,
       assignee: task.assignee,
       tags: task.tags,
-      created_at: now,
-      updated_at: now,
     });
 
-    // If there are notes, attach them to the subcollection
+    // If there are notes visible on the artifact, attach them as a task note
     if (task.notes) {
-      await db.collection(`tasks/${ref.id}/notes`).add({
+      await addNoteToTask({
+        task_id: created.id,
         content: task.notes,
         author: "artifact_import",
-        created_at: now,
       });
     }
 
     console.log(
-      `  [${ref.id}] ${task.title} ` +
+      `  [${created.id}] ${task.title} ` +
         `${task.assignee ? `→ ${task.assignee}` : ""} ` +
         `${task.due_date ? `(due ${task.due_date})` : ""} ` +
         `[${task.priority ?? "medium"}]`,
@@ -1460,7 +1457,7 @@ async function main() {
     In TO DO:
     - "Fix login bug (URGENT - Alice)" with a red underline
     - "Update API docs" with "Bob" written next to it
-    - "Refactor auth middleware" with "⭐⭐ by Friday" next to it
+    - "Refactor auth middleware" with "two stars (high priority) by Friday" next to it
     In DOING:
     - "Design new onboarding flow (Carol)"
     In DONE:
@@ -1499,7 +1496,9 @@ main();
 
 ### Run this right now
 
-Run `project-3/main.ts`. It feeds two text descriptions of artifacts (a whiteboard with TO DO / DOING / DONE columns, and a sticky-note corkboard) and prints each extracted task with its inferred assignee, priority, and due date. Check `data/tasks/` after — the documents are really there, and red-underlined items came back as `critical`, starred items as `high`.
+Run `npx ts-node project-3/main.ts`. Same runner as Projects 1 and 2 — no per-project config needed. It feeds two text descriptions of artifacts (a whiteboard with TO DO / DOING / DONE columns, and a sticky-note corkboard) through the extractor and hands each extracted task off to Project 1's `createTask`. Each row prints with its inferred assignee, priority, and due date.
+
+Check `data/tasks/` after — the documents are really there, and red-underlined items came back as `critical`, starred items as `high`. If the dashboard is running, they show up under the right project group immediately.
 
 Then swap `extractFromText(...)` for `extractFromImage("./my-whiteboard.jpg")` with an actual photo from your phone. Same code, real image.
 
