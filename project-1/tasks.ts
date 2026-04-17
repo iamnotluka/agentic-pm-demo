@@ -43,9 +43,9 @@ export async function getTask(input: { task_id?: string, title?: string }) {
 
     if (input.title) {
         const all = await tasks.get();
-        const match = all.docs.find((d) => {
-            d.data()!.title.toLowerCase().includes(input.title!.toLowerCase());
-        });
+        const match = all.docs.find((d) =>
+            d.data()!.title.toLowerCase().includes(input.title!.toLowerCase())
+        );
 
         if (match) return { id: match.id, ...match.data() };
     }

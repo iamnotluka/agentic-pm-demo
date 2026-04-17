@@ -31,28 +31,28 @@ export async function runTurn(
     });
 
     while (response.stop_reason === "tool_use") {
-        const toolUse = response.content.find(
+        const toolUses = response.content.filter(
             (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
-        )!;
-
-        config.onToolCall?.(toolUse.name, toolUse.input as Record<string, unknown>);
-
-        const result = await config.dispatcher(
-            toolUse.name,
-            toolUse.input as Record<string, unknown>
         );
 
+        const toolResults: Anthropic.ToolResultBlockParam[] = [];
+        for (const toolUse of toolUses) {
+            config.onToolCall?.(toolUse.name, toolUse.input as Record<string, unknown>);
+
+            const result = await config.dispatcher(
+                toolUse.name,
+                toolUse.input as Record<string, unknown>
+            );
+
+            toolResults.push({
+                type: "tool_result",
+                tool_use_id: toolUse.id,
+                content: JSON.stringify(result),
+            });
+        }
+
         history.push({ role: "assistant", content: response.content });
-        history.push({
-            role: "user",
-            content: [
-                {
-                    type: "tool_result",
-                    tool_use_id: toolUse.id,
-                    content: JSON.stringify(result)
-                }
-            ]
-        });
+        history.push({ role: "user", content: toolResults });
 
         response = await client.messages.create({
             model: config.model ?? MODEL,
@@ -61,7 +61,7 @@ export async function runTurn(
             tools: config.tools,
             messages: history
         });
-    }  
+    }
     
     const textBlock = response.content.find(
         (b): b is Anthropic.TextBlock => b.type === "text"

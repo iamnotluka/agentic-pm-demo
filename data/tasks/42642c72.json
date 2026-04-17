@@ -1,8 +1,9 @@
 {
-  "title": "Project 2",
-  "status": "in_progress",
+  "title": "Step One",
+  "status": "done",
   "priority": "medium",
   "project_id": "Project 2",
   "created_at": "2026-04-17T01:15:39.710Z",
-  "updated_at": "2026-04-17T01:15:59.820Z"
+  "updated_at": "2026-04-17T01:38:53.162Z",
+  "completed_at": "2026-04-17T01:38:53.162Z"
 }
