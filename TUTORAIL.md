@@ -1126,10 +1126,12 @@ export async function classifyCot(message: string): Promise<string> {
 }
 ```
 
-### Step 3: The router
+### Step 3: The classifier-comparison harness — `main.test.ts`
+
+Same two-entry-point pattern you'll see for every integration project from here on. `main.test.ts` is the diagnostic: it runs six canned messages through all three classifiers side by side, then does a tool-less routed response for three of them. No task tools yet — the goal is to see the classifiers differ, nothing more. You won't run this after the first day, but it's the thing that tells you *which* classifier strategy to trust when you build the real agent in Step 4.
 
 ```typescript
-// project-2/main.ts
+// project-2/main.test.ts
 import { client, MODEL } from "../shared/client";
 import { SPECIALIST_PROMPTS } from "./categories";
 import { classifySimple, classifyFewShot, classifyCot } from "./classifiers";
@@ -1185,13 +1187,100 @@ async function main() {
 main();
 ```
 
+### Step 4: Compose into an interactive REPL — `main.ts`
+
+The harness proved classification works. Now wire it into a real REPL that actually does things: classify each turn, swap the specialist prompt in, keep Project 1's tool-use guardrails, dispatch through the shared `runTurn` loop against the Project-1 tool set. Everything in this file either comes from Project 1 or from `./classifiers` + `./categories`. No new shared modules.
+
+```typescript
+// project-2/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "./classifiers";
+import { SPECIALIST_PROMPTS } from "./categories";
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Always resolve the real ID via get_task
+  (by title) or list_tasks before calling update_task, delete_task, or add_note_to_task.
+- Format descriptions as one tight sentence. Format notes as short skimmable lines with
+  hyphen bullets ("- ").`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("PM Router (type 'quit' to exit)\n");
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+Two design calls worth flagging:
+
+1. **Compose, don't replace, the system prompt.** The specialist sets the *voice* ("You are a task-creation specialist…"). Project 1's guardrails ("never trust user-typed IDs…") are *process* rules that apply regardless of voice. Concatenating the specialist on top of `BASE_RULES` keeps both. Swapping the specialist alone would silently lose every guardrail.
+2. **The classifier runs on Haiku.** `project-2/classifiers.ts` already points at the `HAIKU` export from `shared/client.ts`. Classification is a "pick one label from a short list" job — Sonnet is overkill here and makes every turn feel sluggish. Keep Sonnet for the specialist response (`runTurn` uses `MODEL`).
+
 ### What to notice
 
 1. The simple classifier struggles with ambiguous messages ("I'm worried we won't finish..." could be Progress Query OR Planning)
 2. Few-shot examples anchor Claude's understanding of category boundaries
 3. Chain-of-thought forces reasoning, catching edge cases the simple version misses
 4. The two-stage pattern (classify then route) separates concerns cleanly
-5. Prefilling with `<category>` and using `stop_sequences` gives clean, parseable output
+5. Strong instructions plus `stop_sequences` on CoT keep the output clean without needing assistant-message prefill (which the current model doesn't support)
 6. The three classifiers run in `Promise.all` — parallel API calls for faster comparison
 7. Multi-intent messages like "Move the onboarding flow to next sprint AND mark the API rework as done" will classify as a single intent (probably Status Update). That's a real limitation of pure classification — splitting is not what this project does.
 
@@ -1575,25 +1664,93 @@ export async function importTasksFromImage(input: { image_path: string }) {
 **Compose the REPL** — identical shape to Project 2's integrated `main.ts`, but with the image-import tool appended and one extra rule in `BASE_RULES` telling the agent when to reach for it:
 
 ```typescript
-// project-3/main.ts (sketch — full file in the repo)
+// project-3/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
 import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
 import { importTasksFromImage } from "./extract";
 import { importTasksFromImageTool } from "./tools";
-// ... plus the Project-1 handlers, Project-2 classifier and SPECIALIST_PROMPTS,
-// the shared runTurn loop, a dispatcher, and the buildSystem(category) helper
-// from Project 2.
 
 const tools = [...taskTools, importTasksFromImageTool];
 
-const BASE_RULES = `...same guardrails as Project 2's main.ts, plus:
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Always resolve the real ID via get_task
+  (by title) or list_tasks before calling update_task, delete_task, or add_note_to_task.
+  Only pass IDs returned by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence. Format notes as short skimmable lines with
+  hyphen bullets ("- "). Never use markdown headers or bold — they render as literal
+  characters.
 - If the user references a local image, use import_tasks_from_image with the filename —
-  the handler looks in ./images/ and fuzzy-matches close spellings, so you don't need to
-  guess a full path.
+  the handler looks in ./images/ and fuzzy-matches close spellings, so you don't need
+  to guess a full path.
 - If the tool returns \`candidates\` without an \`imported\` list, the name was ambiguous
   or not found — relay the candidates to the user and ask which one they meant.`;
 
-// dispatcher adds one line: import_tasks_from_image: importTasksFromImage
-// The REPL loop is identical to Project 2's main.ts.
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+    import_tasks_from_image: importTasksFromImage,
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("PM Agent — projects 1+2+3 (type 'quit' to exit)\n");
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
 ```
 
 No changes to the tool loop, no new shared modules, no fresh dispatcher pattern — Project 3 just adds one capability to the same agent.
@@ -1774,10 +1931,12 @@ export const memoryTools: Anthropic.Tool[] = [
 ];
 ```
 
-### Step 2: The chat loop with memory
+### Step 2: The batch demo — `main.test.ts`
+
+Same pattern as Projects 2 and 3: this is the diagnostic harness. It plays three scripted sessions to prove that memory survives between them. `history` resets at the start of each session, but the bot still remembers your team because it reads the memory documents. It's how you verify the memory plumbing works before integrating it into the unified REPL.
 
 ```typescript
-// project-4/main.ts
+// project-4/main.test.ts
 import Anthropic from "@anthropic-ai/sdk";
 import { client, MODEL } from "../shared/client";
 import {
@@ -1902,29 +2061,177 @@ async function main() {
 main();
 ```
 
+### Step 3: Compose memory into the unified REPL — `main.ts`
+
+The batch demo proves memory works. Now fold it into the same REPL shape Projects 2 and 3 already established. Project 4 just adds four more tools to the same agent.
+
+```typescript
+// project-4/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
+import { importTasksFromImage } from "../project-3/extract";
+import { importTasksFromImageTool } from "../project-3/tools";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "./memory";
+
+const tools = [...taskTools, importTasksFromImageTool, ...memoryTools];
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Task IDs are case-sensitive hex strings
+  and the underlying filesystem may silently treat mismatched case as the same file,
+  corrupting data. Always resolve the real ID first via get_task (by title) or list_tasks
+  before calling update_task, delete_task, or add_note_to_task. Only pass IDs returned
+  by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence — what the task is about, not how to do it.
+- Format notes as short skimmable lines with hyphen bullets ("- "). Never use markdown
+  headers (#) or bold/italic syntax — those render as literal characters.
+
+IMAGES:
+- If the user references a local image (photo, screenshot, whiteboard artifact, anything
+  ending in .png/.jpg/.jpeg/.gif/.webp), use import_tasks_from_image with that path.
+- Images are expected to live in ./images/. Pass just the filename — the handler looks
+  it up in ./images/ and fuzzy-matches close spellings. If the tool returns \`candidates\`
+  with no \`imported\` list, relay the list to the user and ask which one they meant.
+
+MEMORY (cross-session context):
+- On the FIRST turn of each run (when history is empty), call memory_read with no key to
+  see what you already know about this user's team, conventions, and preferences.
+- When you learn something durable, save it with memory_write. Standard keys:
+  * team_members — { name, role, skills, current_focus }[]
+  * project_conventions — sprint_length, standup_time, definition_of_done, naming
+  * user_preferences — communication style, report format, tone
+  * recurring_themes — observations like "auth work always slips past estimates"
+- When the user corrects you, use memory_update to merge only the changed fields.
+- DO NOT store task data in memory. Tasks live in the tasks collection.
+- Reference memories naturally. "Oh right, Alice is on backend" reads better than
+  "According to my team_members memory, Alice is on backend."`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+    import_tasks_from_image: importTasksFromImage,
+    memory_read: memoryRead,
+    memory_write: memoryWrite,
+    memory_update: memoryUpdate,
+    memory_delete: memoryDelete,
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("PM Agent — projects 1+2+3+4 (type 'quit' to exit)\n");
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+The interesting design call is where the memory rule lives. Specialist prompts from Project 2 swap per turn to change *voice*; the memory rule is process guidance that applies on every turn, so it goes into `BASE_RULES` alongside the task and image rules. The "read on the first turn" part handles itself naturally — when `history` is empty, the agent follows the rule; on later turns, memory is already in context.
+
 ### What to notice
 
-1. Session 2 starts with an empty `history`, but Claude reads memory documents and knows everything
+1. Session 2 of the batch demo starts with an empty `history`, but Claude reads memory documents and knows everything
 2. Claude autonomously organizes memory into semantic keys (`team_members`, `project_conventions`) — without being told exactly how
 3. Corrections trigger `memory_update` (field merge), not `memory_write` (full overwrite) — preserves unrelated fields
 4. Check `data/memories/` on disk — the files are human-readable JSON, great for debugging
 5. The system prompt explicitly tells Claude NOT to store task data in memory. This is the critical distinction: memory = learned context, tasks/projects/team collections = source of truth
 6. When the user says "What do you know about Bob?", Claude reads `team_members`, not `tasks` — because memory is where durable facts about people live
+7. `main.ts` now composes 1+2+3+4: Project 1 CRUD, Project 2 classifier, Project 3 image import, Project 4 memory — same REPL, four more tools
 
 ### Run this right now
 
-Run `project-4/main.ts`. You'll watch three separate sessions play out, each with its own fresh `history` array. Watch the `[Memory: memory_read(...)]` log lines — at the very top of session 2 and 3, the bot reads memory before saying anything, then greets you by name and references team details you only told it once.
+Project 4 ships two entry points, like Projects 2 and 3.
 
-Open `data/memories/` on disk — you'll see `team_members.json`, `project_conventions.json`, `user_preferences.json` as human-readable files. Try editing one by hand, then start a new session — the bot sees your edits.
+**1. Memory persistence demo** — `npx ts-node project-4/main.test.ts`
 
-**New vs. Project 3:** Projects 1-3 all started from zero every time you ran `main.ts`. Tell the bot your team on Monday, come back Tuesday — it knew nothing. Now the bot has continuity: team, conventions, preferences, and your corrections persist across runs. The `tasks` collection is still the source of truth for *what* needs doing; memory is the source of truth for *context about how you work*.
+Three scripted sessions prove memory crosses conversation boundaries. Watch the `[Memory: memory_read(...)]` lines at the top of sessions 2 and 3 — the bot reads memory before answering, then greets you by name and recalls details you only mentioned once.
+
+Open `data/memories/` after — `team_members.json`, `project_conventions.json`, `user_preferences.json` are human-readable. Edit one by hand, re-run, and the bot sees the edit.
+
+**2. The unified PM agent** — `npx ts-node project-4/main.ts`
+
+Projects 1 + 2 + 3 + 4 in one REPL. Same classifier-driven routing, same task and image tools, plus memory. Try a sequence like:
+
+```
+You: I'm Alex, PM for Project Phoenix. Alice does backend, Bob does frontend.
+  [routed -> general chat]
+  -> memory_read()
+  -> memory_write({"key":"team_members",...})
+You: Add a high-priority task to fix the auth bug
+  [routed -> task creation]
+  -> create_task({"title":"Fix the auth bug","priority":"high"})
+You: Who owns auth right now?
+  [routed -> progress query]
+Bot: Alice owns the auth work.
+```
+
+Quit, re-run, and the second session still knows Alice owns auth — because memory survived.
+
+**New vs. Project 3:** Projects 1–3 started from zero every run. Tell the bot your team on Monday, come back Tuesday — it knew nothing. Now it has continuity: team, conventions, preferences, and your corrections persist across runs. The `tasks` collection is still the source of truth for *what* needs doing; memory is the source of truth for *context about how you work*.
 
 ### Stretch goals
 
 - Add timestamps to every learned fact and have Claude reference them ("You told me this last week")
 - Implement `memory_search` to find memories by field value ("who owns auth?")
 - Create a `session_log` memory that records key decisions per session
-- Combine with Project 1: the bot now manages tasks AND remembers context
+- Pre-fetch memory summary at REPL startup and inject it into `BASE_RULES` so the bot doesn't need to burn a tool call on the first turn
 
 ---
 
