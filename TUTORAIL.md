@@ -1197,11 +1197,21 @@ main();
 
 ### Run this right now
 
-Run `project-2/main.ts`. You'll see the same six test messages classified by all three classifiers side by side, then routed through specialist prompts. Try replacing the test messages with your own.
+Project 2 ships two entry points. Run both.
 
-Ask for "a short status report I can paste into Slack" — it comes back structured, bulleted, executive-scannable. Now ask "what should I focus on today?" — totally different tone, decisive, planning-flavored.
+**1. Compare the classifiers** — `npx ts-node project-2/main.test.ts`
 
-**New vs. Project 1:** Project 1 used one system prompt for every message, so a quick status check and a detailed report came back in the same jack-of-all-trades tone. Now the prompt changes per intent — reports are crisp, planning is decisive, status updates are brief. Same tools could sit behind this, but the *voice* fits the request.
+The six canned test messages run through all three classifiers side by side, then three of them run through a tool-less specialist for a response-tone demo. Watch where Simple disagrees with Few-shot, and where CoT catches what both miss. Try swapping in your own messages.
+
+**2. Run the integrated router** — `npx ts-node project-2/main.ts`
+
+This is Project 1's task-manager REPL with Project 2's classifier in front of it. It imports the tools and handlers directly from `project-1/` — first cross-project composition in the tutorial, and the pattern every later project follows (each one adds a module, later ones compose earlier ones).
+
+Every turn is classified with CoT (on Haiku — cheap, fast, accurate enough), the matching specialist prompt is composed on top of a shared `BASE_RULES` block carrying Project 1's tool-use guardrails, and `runTurn` dispatches through the full Project 1 tool set against the real document store.
+
+Ask for "a short status report I can paste into Slack" and then "add a bug for the intermittent 500s" — same bot, two completely different voices, same underlying task store. You'll see a `[routed → …]` breadcrumb per turn so you can watch the classifier pick a lane.
+
+**New vs. Project 1:** Project 1 used one system prompt for every message, so a quick status check and a detailed report came back in the same jack-of-all-trades tone. Now the prompt changes per intent *and the same tools from Project 1 sit behind it* — reports are crisp, planning is decisive, status updates are brief, tasks still get created and notes still land in the store. Voice adapts, behavior stays correct.
 
 ### Stretch goals
 
