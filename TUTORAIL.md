@@ -191,7 +191,15 @@ Before starting the projects, create this Firestore-style document store. It mim
 
 ```typescript
 // shared/store.ts
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "fs";
+import {
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  unlinkSync,
+  statSync,
+} from "fs";
 import { join } from "path";
 import { randomUUID } from "crypto";
 
@@ -208,28 +216,50 @@ interface QuerySnapshot<T = Record<string, unknown>> {
   empty: boolean;
 }
 
+/**
+ * Collection path semantics:
+ *   "tasks"                     → data/tasks/
+ *   "tasks/abc123/notes"        → data/tasks/abc123/notes/    (subcollection)
+ *   "users/u1/daily"            → data/users/u1/daily/        (nested)
+ *
+ * A document at `{collectionPath}/{id}` lives on disk as
+ *   data/{collectionPath}/{id}.json
+ *
+ * A document and a subcollection can coexist: docs/abc123.json (the document)
+ * sits next to docs/abc123/ (the directory that holds its subcollections).
+ */
+function normalizeCollectionPath(path: string): string {
+  // Strip leading/trailing slashes so "tasks", "/tasks/", and "tasks/" all match.
+  return path.replace(/^\/+|\/+$/g, "");
+}
+
 class DocRef<T = Record<string, unknown>> {
   constructor(
-    private collectionPath: string,
-    public id: string,
+    private readonly collectionPath: string,
+    public readonly id: string,
   ) {}
 
-  private get filePath(): string {
+  /** Filesystem path to this document's JSON file. */
+  private get docFilePath(): string {
     return join(DATA_DIR, this.collectionPath, `${this.id}.json`);
   }
 
+  /** Filesystem path to the directory that holds this document's collection. */
+  private get collectionDir(): string {
+    return join(DATA_DIR, this.collectionPath);
+  }
+
   async get(): Promise<DocSnapshot<T>> {
-    if (!existsSync(this.filePath)) {
+    if (!existsSync(this.docFilePath)) {
       return { id: this.id, exists: false, data: () => undefined };
     }
-    const raw = JSON.parse(readFileSync(this.filePath, "utf-8"));
+    const raw = JSON.parse(readFileSync(this.docFilePath, "utf-8"));
     return { id: this.id, exists: true, data: () => raw as T };
   }
 
   async set(data: T): Promise<void> {
-    const dir = join(DATA_DIR, this.collectionPath);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(this.filePath, JSON.stringify(data, null, 2));
+    mkdirSync(this.collectionDir, { recursive: true });
+    writeFileSync(this.docFilePath, JSON.stringify(data, null, 2));
   }
 
   async update(fields: Partial<T>): Promise<void> {
@@ -239,15 +269,20 @@ class DocRef<T = Record<string, unknown>> {
   }
 
   async delete(): Promise<void> {
-    if (existsSync(this.filePath)) unlinkSync(this.filePath);
+    if (existsSync(this.docFilePath)) unlinkSync(this.docFilePath);
   }
 }
 
 class CollectionRef<T = Record<string, unknown>> {
-  constructor(private path: string) {}
+  constructor(private readonly collectionPath: string) {}
+
+  /** Filesystem path to this collection's directory. */
+  private get collectionDir(): string {
+    return join(DATA_DIR, this.collectionPath);
+  }
 
   doc(id: string): DocRef<T> {
-    return new DocRef<T>(this.path, id);
+    return new DocRef<T>(this.collectionPath, id);
   }
 
   async add(data: T): Promise<DocRef<T>> {
@@ -258,21 +293,33 @@ class CollectionRef<T = Record<string, unknown>> {
   }
 
   async get(): Promise<QuerySnapshot<T>> {
-    const dir = join(DATA_DIR, this.path);
-    if (!existsSync(dir)) return { docs: [], empty: true };
-    const files = readdirSync(dir).filter((f) => f.endsWith(".json"));
-    const docs = files.map((f) => {
-      const id = f.replace(".json", "");
-      const raw = JSON.parse(readFileSync(join(dir, f), "utf-8"));
+    if (!existsSync(this.collectionDir)) return { docs: [], empty: true };
+
+    // Only include regular JSON files. Directories inside a collection are
+    // subcollections (one per document id) and must not be returned as docs.
+    const entries = readdirSync(this.collectionDir);
+    const jsonFiles = entries.filter((entry) => {
+      if (!entry.endsWith(".json")) return false;
+      try {
+        return statSync(join(this.collectionDir, entry)).isFile();
+      } catch {
+        return false;
+      }
+    });
+
+    const docs = jsonFiles.map((f) => {
+      const id = f.replace(/\.json$/, "");
+      const raw = JSON.parse(readFileSync(join(this.collectionDir, f), "utf-8"));
       return { id, exists: true, data: () => raw as T } as DocSnapshot<T>;
     });
+
     return { docs, empty: docs.length === 0 };
   }
 }
 
 class DocumentStore {
   collection<T = Record<string, unknown>>(name: string): CollectionRef<T> {
-    return new CollectionRef<T>(name);
+    return new CollectionRef<T>(normalizeCollectionPath(name));
   }
 }
 
