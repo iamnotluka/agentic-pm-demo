@@ -2290,10 +2290,13 @@ Be specific about which task depends on which.`,
 };
 ```
 
-### Step 2: The orchestrator with parallel execution
+### Step 2: Expose the orchestrator as a tool — `planner.ts`
+
+The core of Project 5 is a three-phase orchestrator: write briefs, delegate in parallel, synthesize. To fit into the same REPL as Projects 1–4, extract that flow into a standalone function with a tool schema wrapper. The batch demo calls the function directly; the REPL exposes it as `plan_sprint` and lets the agent invoke it when a user asks for a sprint plan.
 
 ```typescript
-// project-5/main.ts
+// project-5/planner.ts
+import Anthropic from "@anthropic-ai/sdk";
 import { db } from "../shared/store";
 import type { Task, TeamMember } from "../shared/types";
 import { llmCall, SPECIALISTS } from "./agents";
@@ -2319,17 +2322,20 @@ async function loadContext(): Promise<string> {
   return `Team:\n${JSON.stringify(team, null, 2)}\n\nBacklog:\n${JSON.stringify(tasks, null, 2)}`;
 }
 
-async function planSprint(request: string): Promise<string> {
+export async function planSprint(
+  input: { request: string },
+  opts: { onPhase?: (phase: string, detail?: string) => void } = {},
+) {
+  const { onPhase } = opts;
   const context = await loadContext();
 
-  // Phase 1: Orchestrator analyzes and writes specialist briefs
-  console.log("Phase 1: Orchestrator analyzing request...\n");
-
+  // Phase 1: orchestrator analyzes the request and writes specialist briefs
+  onPhase?.("orchestrator");
   const orchestratorResponse = await llmCall(`
 You are a sprint planning orchestrator. Analyze the user's request and write specific
 briefs for the specialists you'll consult.
 
-User request: ${request}
+User request: ${input.request}
 
 Context: ${context}
 
@@ -2345,40 +2351,36 @@ Available specialists: capacity_planner, priority_analyst, dependency_resolver.
 
 Always include all three specialists unless the request is very narrow.`);
 
-  const analysisMatch = orchestratorResponse.match(/<analysis>([\s\S]*?)<\/analysis>/);
-  if (analysisMatch) console.log(`Analysis: ${analysisMatch[1].trim()}\n`);
-
+  const analysis =
+    orchestratorResponse.match(/<analysis>([\s\S]*?)<\/analysis>/)?.[1]?.trim() ?? "";
   const briefs = parseTasks(orchestratorResponse);
-  console.log(`Delegating to: ${briefs.map((b) => b.specialist).join(", ")}\n`);
+  const specialists_consulted = briefs.map((b) => b.specialist);
+  onPhase?.("delegating", specialists_consulted.join(", "));
 
-  // Phase 2: Specialists work in PARALLEL (Promise.all)
-  console.log("Phase 2: Specialists working in parallel...\n");
-
+  // Phase 2: specialists work in PARALLEL (Promise.all)
   const reports = await Promise.all(
     briefs.map(async (brief) => {
       const spec = SPECIALISTS[brief.specialist];
       if (!spec) return { specialist: brief.specialist, report: "Unknown specialist" };
-
       const report = await llmCall(
         `Context: ${context}\n\nYour brief: ${brief.brief}\n\nProvide your analysis.`,
         spec.system,
       );
-      console.log(`  [${brief.specialist}] Done (${report.length} chars)`);
+      onPhase?.("specialist_done", `${brief.specialist} (${report.length} chars)`);
       return { specialist: brief.specialist, report };
     }),
   );
 
-  // Phase 3: Synthesize
-  console.log("\nPhase 3: Synthesizing final sprint plan...\n");
-
+  // Phase 3: synthesize specialist reports into a final plan
+  onPhase?.("synthesizing");
   const reportsText = reports
     .map((r) => `=== ${r.specialist.toUpperCase()} ===\n${r.report}`)
     .join("\n\n");
 
-  return llmCall(`
+  const plan = await llmCall(`
 You are synthesizing specialist reports into a final sprint plan.
 
-Original request: ${request}
+Original request: ${input.request}
 
 ${reportsText}
 
@@ -2390,10 +2392,51 @@ Produce:
 
 Be specific — use actual task titles and team member names from the reports.
 Format as a short, scannable plan the user can accept or push back on.`);
+
+  return { analysis, specialists_consulted, plan };
 }
 
+export const planSprintTool: Anthropic.Tool = {
+  name: "plan_sprint",
+  description:
+    "Produce a sprint plan by delegating to three specialists (capacity, priority, " +
+    "dependencies) in parallel and synthesizing their reports. Use this when the user asks " +
+    "to plan a sprint, allocate work for the next cycle, or decide what goes into a sprint. " +
+    "The tool reads the team and backlog from the store itself — do NOT paste task or team " +
+    "data into the request. Keep `request` concise: the user's ask plus any explicit " +
+    "constraints (duration, focus area, deadlines).",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      request: {
+        type: "string",
+        description:
+          "The user's sprint request in natural language, preserving constraints like " +
+          "sprint length, focus area, and deadlines.",
+      },
+    },
+    required: ["request"],
+  },
+};
+```
+
+Two design calls worth calling out:
+
+- `planSprint` takes a structured input object (`{ request }`) instead of a bare string. That matches how every other tool handler in the project looks — the dispatcher can hand the raw `input` object straight through without unpacking.
+- `onPhase` is an optional callback for progress events. The batch demo subscribes to it to reproduce the original three-phase log; the REPL leaves it off because the agent's tool-use line already makes the tool call visible.
+
+### Step 3: The batch demo — `main.test.ts`
+
+Same seeding and direct invocation as before, now calling into `planner.ts` and subscribing to phase events to print the phase-by-phase log.
+
+```typescript
+// project-5/main.test.ts
+import { db } from "../shared/store";
+import type { Task, TeamMember } from "../shared/types";
+import { planSprint } from "./planner";
+
 async function main() {
-  // Seed some data
+  // Seed team
   await db.collection<TeamMember>("team").doc("alice").set({
     name: "Alice",
     role: "Backend Lead",
@@ -2413,6 +2456,7 @@ async function main() {
     capacity_hours_per_week: 30,
   });
 
+  // Seed backlog
   const now = new Date().toISOString();
   const seedTasks: Array<Partial<Task> & { title: string }> = [
     {
@@ -2476,18 +2520,181 @@ async function main() {
     } as Task);
   }
 
-  const result = await planSprint(
-    "Plan a 2-week sprint starting next Monday, focus on finishing the auth work so we can ship.",
+  const { analysis, plan } = await planSprint(
+    {
+      request:
+        "Plan a 2-week sprint starting next Monday, focus on finishing the auth work so we can ship.",
+    },
+    {
+      onPhase: (phase, detail) => {
+        switch (phase) {
+          case "orchestrator":
+            console.log("Phase 1: Orchestrator analyzing request...\n");
+            break;
+          case "delegating":
+            console.log(`Delegating to: ${detail}\n`);
+            console.log("Phase 2: Specialists working in parallel...\n");
+            break;
+          case "specialist_done":
+            console.log(`  [${detail}]`);
+            break;
+          case "synthesizing":
+            console.log("\nPhase 3: Synthesizing final sprint plan...\n");
+            break;
+        }
+      },
+    },
   );
 
+  if (analysis) console.log(`Analysis: ${analysis}\n`);
   console.log("=".repeat(60));
   console.log("FINAL SPRINT PLAN");
   console.log("=".repeat(60));
-  console.log(result);
+  console.log(plan);
 }
 
 main();
 ```
+
+### Step 4: Compose sprint planning into the unified REPL — `main.ts`
+
+The batch demo proves the orchestrator works. Now fold it into the same REPL shape Projects 2, 3, and 4 already established. Project 5 just adds one more tool — `plan_sprint` — to the same agent. Everything underneath (tasks, images, memory) comes along because `main.ts` imports directly from the earlier projects.
+
+```typescript
+// project-5/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
+import { importTasksFromImage } from "../project-3/extract";
+import { importTasksFromImageTool } from "../project-3/tools";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "../project-4/memory";
+import { planSprint, planSprintTool } from "./planner";
+
+const tools = [
+  ...taskTools,
+  importTasksFromImageTool,
+  ...memoryTools,
+  planSprintTool,
+];
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Task IDs are case-sensitive hex strings
+  and the underlying filesystem may silently treat mismatched case as the same file,
+  corrupting data. Always resolve the real ID first via get_task (by title) or list_tasks
+  before calling update_task, delete_task, or add_note_to_task. Only pass IDs returned
+  by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence — what the task is about, not how to do it.
+- Format notes as short skimmable lines with hyphen bullets ("- "). Never use markdown
+  headers (#) or bold/italic syntax — those render as literal characters.
+
+IMAGES:
+- If the user references a local image (photo, screenshot, whiteboard artifact, anything
+  ending in .png/.jpg/.jpeg/.gif/.webp), use import_tasks_from_image with that path.
+- Images are expected to live in ./images/. Pass just the filename — the handler looks
+  it up in ./images/ and fuzzy-matches close spellings. If the tool returns \`candidates\`
+  with no \`imported\` list, relay the list to the user and ask which one they meant.
+
+MEMORY (cross-session context):
+- On the FIRST turn of each run (when history is empty), call memory_read with no key to
+  see what you already know about this user's team, conventions, and preferences.
+- When you learn something durable, save it with memory_write. Standard keys:
+  * team_members — { name, role, skills, current_focus }[]
+  * project_conventions — sprint_length, standup_time, definition_of_done, naming
+  * user_preferences — communication style, report format, tone
+  * recurring_themes — observations like "auth work always slips past estimates"
+- When the user corrects you, use memory_update to merge only the changed fields.
+- DO NOT store task data in memory. Tasks live in the tasks collection.
+- Reference memories naturally.
+
+SPRINT PLANNING:
+- When the user asks to plan a sprint, allocate work for the next cycle, or decide what
+  goes into a sprint, call plan_sprint with a concise natural-language request.
+- plan_sprint reads the team and backlog from the store itself — do NOT paste task or
+  team data into the request, and do NOT call list_tasks first just to feed it in.
+- The tool delegates to three specialists in parallel (capacity, priority, dependencies)
+  and returns a synthesized plan. Expect it to take longer than a normal tool call.
+- Preserve the synthesized plan in your reply rather than re-summarizing — the user
+  wants the specialists' ordering, capacity notes, and risks, not a paraphrase.`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+    import_tasks_from_image: importTasksFromImage,
+    memory_read: memoryRead,
+    memory_write: memoryWrite,
+    memory_update: memoryUpdate,
+    memory_delete: memoryDelete,
+    plan_sprint: planSprint,
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("PM Agent — projects 1+2+3+4+5 (type 'quit' to exit)\n");
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+The interesting design call is that `plan_sprint` doesn't take team or backlog data as arguments. The orchestrator reads them directly from the same store every other tool writes to. That means sprint planning composes naturally with every earlier project: add a task with `create_task`, scan a whiteboard with `import_tasks_from_image`, remember a team member via `memory_write` — all of it feeds the next sprint plan automatically, without the REPL having to pass anything through.
 
 ### What to notice
 
@@ -2495,25 +2702,53 @@ main();
 2. `Promise.all` runs three specialists in parallel (3x faster than sequential)
 3. The synthesis step integrates insights and resolves conflicts (e.g. capacity wants to move a task, priority says no — synthesis resolves)
 4. All three specialists read the same context (team + backlog as JSON), but each has a specific lens
-5. The context is loaded from Firestore — swap out the mock data for a real system and nothing else changes
+5. Context is loaded from Firestore — swap the mock data for a real system and nothing else changes
 6. Briefs are specific: "Should Alice take both the OAuth handler AND the session middleware?" — the orchestrator writes questions, not generic prompts
+7. Exposing the orchestrator as a single `plan_sprint` tool keeps the agent's tool surface small: the outer REPL sees one button, and behind it four LLM calls fire (one orchestrator + three specialists + one synthesizer) across two layers of concurrency
+8. `main.ts` now composes 1+2+3+4+5: Project 1 CRUD, Project 2 classifier, Project 3 image import, Project 4 memory, Project 5 sprint planning — same REPL, one more tool
 
 ### Run this right now
 
-Run `project-5/main.ts`. It seeds a team (Alice, Bob, Carol) and six tasks, then asks "Plan a 2-week sprint focused on finishing the auth work." Watch the three log lines:
+Project 5 ships two entry points, like Projects 2, 3, and 4.
+
+**1. Batch sprint-planning demo** — `npx ts-node project-5/main.test.ts`
+
+Seeds a team (Alice, Bob, Carol) and six tasks, then asks "Plan a 2-week sprint focused on finishing the auth work." Watch the phase-by-phase log:
 
 ```
 Phase 1: Orchestrator analyzing request...
+Delegating to: capacity_planner, priority_analyst, dependency_resolver
+
 Phase 2: Specialists working in parallel...
-  [capacity_planner] Done (842 chars)
-  [priority_analyst] Done (756 chars)
-  [dependency_resolver] Done (891 chars)
+  [capacity_planner (842 chars)]
+  [priority_analyst (756 chars)]
+  [dependency_resolver (891 chars)]
+
 Phase 3: Synthesizing final sprint plan...
 ```
 
-Three specialists return at roughly the same time (parallel, not sequential). The final plan names specific tasks, specific assignees, and explains the ordering.
+Specialists finish at roughly the same time (parallel, not sequential). The final plan names specific tasks, specific assignees, and explains the ordering.
 
-**New vs. Project 4:** Projects 1-4 were one-Claude-call-at-a-time. Even the router in Project 2 was a single call deciding which specialist to invoke. Now a single user request fans out to multiple Claude calls running concurrently, each with a different system prompt and focus, then gets synthesized. That's real delegation — not one agent picking a tool, but one agent coordinating several agents.
+**2. The unified PM agent** — `npx ts-node project-5/main.ts`
+
+Projects 1 + 2 + 3 + 4 + 5 in one REPL. Everything you had in Project 4, plus the sprint planner behind a tool. Try a sequence like:
+
+```
+You: I'm Alex, PM for Project Phoenix. Alice does backend, Bob does frontend.
+  [routed -> general chat]
+  -> memory_write({"key":"team_members",...})
+You: Add a critical-priority task to implement the OAuth callback
+  [routed -> task creation]
+  -> create_task({"title":"Implement OAuth callback","priority":"critical"})
+You: Plan a 2-week sprint focused on auth
+  [routed -> task creation]
+  -> plan_sprint({"request":"Plan a 2-week sprint focused on auth"})
+Bot: Here's the plan...
+```
+
+Turn 1 persists team context via memory. Turn 2 adds work to the backlog. Turn 3 delegates to three specialists in parallel against exactly that team and backlog — no extra prompting needed. Quit, re-run tomorrow, and the sprint plan still draws on the same team because memory carried it across.
+
+**New vs. Project 4:** Projects 1–4 were one-Claude-call-at-a-time. Even the router in Project 2 was a single call deciding which specialist to invoke. Now a single user request fans out to multiple Claude calls running concurrently, each with a different system prompt and focus, then gets synthesized. That's real delegation — not one agent picking a tool, but one agent coordinating several agents — and it slots cleanly behind a single tool so the outer REPL doesn't know or care that the tool expanded into four parallel LLM calls under the hood.
 
 ### Stretch goals
 
