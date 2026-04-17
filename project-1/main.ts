@@ -42,9 +42,8 @@ async function main() {
     console.log("Task Manager (type 'quit' to exit)\n");
 
     while (true) {
-        const input = await rl.question("> ");
+        const input = await rl.question("You: ");
         if (input.toLowerCase() === 'quit') break;
-        console.log("\n");
         const reply = await runTurn(input, history, {
             tools,
             dispatcher,
