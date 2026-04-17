@@ -1,0 +1,3277 @@
+# Learning Claude Patterns: 8 Side Projects (Project Management / TypeScript)
+
+Each project teaches 1-2 core patterns from the Claude Cookbooks. They're ordered so each one builds on what you learned before. Each should take half a day to a full day max.
+
+The running example across all 8 projects is a **Project Management assistant** — tasks with notes, status, due dates, assignees, and projects. By the end, you'll have built a fully async, multi-agent, memory-aware PM assistant that handles vision, classification, planning, and long conversations.
+
+All projects use a Firestore-style document store for persistence.
+
+---
+
+## What You'll Be Building
+
+Here's a sample conversation with the final assistant (after Project 8). Notice how the agent responds **instantly** even when work is happening in the background, and how it references past context from memory.
+
+### Example conversation
+
+```
+You: Morning! Starting the day. What's on fire?
+
+Bot: Good morning, Alex. Two things stand out:
+     • "OAuth callback handler" (Alice, critical) is due tomorrow — still in_progress
+     • "OAuth UX flows" (Carol) is overdue by 1 day
+     Nothing else critical.
+
+You: Log that Carol finished the OAuth UX flows yesterday, and add a note that
+     Bob found a workaround for the iOS keyboard issue on the login screen.
+
+Bot: On it — applying those updates now.
+
+You: While we're here, show me Alice's tasks.
+
+Bot: Alice has 2 open:
+     • OAuth callback handler — in_progress, due 2026-04-24 (critical)
+     • Session middleware refactor — todo (high)
+     She's at ~28h of estimated work.
+
+You: Plan tomorrow for me.
+
+Bot: Morning standup at 9:30 (your usual). Focus areas:
+     1. Alice to ship OAuth callback before EOD
+     2. Bob to move to login screen integration now that Carol's flows are done
+     3. Review the accessibility audit — it's been in todo for a week
+     I can draft a standup Slack post if useful.
+
+You: Yes please.
+
+Bot: Drafting now — I'll have it ready in a moment.
+     [On your next message, the report will be available.]
+
+You: Anything else I should know?
+
+Bot: Just finished the standup draft. Here it is:
+     ──────────────────────────────
+     📊 Standup — 2026-04-17
+     Done yesterday: OAuth UX flows (Carol)
+     In progress: OAuth callback (Alice, ships today)
+     Blocked: none
+     Overdue: 0 after yesterday's updates
+     ──────────────────────────────
+     Also, FYI — I moved Bob back onto the frontend work per what you told me
+     last week; he's unblocked on the keyboard issue.
+```
+
+### What the document store looks like after that conversation
+
+```
+data/
+├── team/
+│   ├── alice.json          { name: "Alice", role: "Backend Lead", ... }
+│   ├── bob.json            { name: "Bob",   role: "Frontend",     ... }
+│   └── carol.json          { name: "Carol", role: "Designer",     ... }
+│
+├── tasks/
+│   ├── a7f2c1.json         { title: "OAuth callback handler",
+│   │                         status: "in_progress", priority: "critical",
+│   │                         assignee: "alice", due_date: "2026-04-24" }
+│   ├── b3d8e9.json         { title: "OAuth UX flows",
+│   │                         status: "done", assignee: "carol",
+│   │                         completed_at: "2026-04-16T..." }
+│   ├── b3d8e9/
+│   │   └── notes/
+│   │       └── n01.json    { content: "Bob found workaround for iOS keyboard...",
+│   │                         author: "agent" }
+│   └── c4e7f0.json         { title: "Session middleware refactor",
+│                             status: "todo", assignee: "alice" }
+│
+├── memories/
+│   ├── team_members.json   { alice: "backend lead, auth owner",
+│   │                         bob: "frontend (moved back from platform 2026-04-10)",
+│   │                         carol: "designer, onboarding + OAuth UX" }
+│   ├── project_conventions.json
+│   │                       { sprint_length: "2 weeks",
+│   │                         standup_time: "9:30",
+│   │                         definition_of_done: "tests + docs" }
+│   └── user_preferences.json
+│                           { report_format: "short bullets, no paragraphs" }
+│
+├── sessions/
+│   └── session-1729094400.json
+│                           { summary: "Standup coverage on 2026-04-17...",
+│                             compactions: 0 }
+│
+└── task_queue/
+    ├── q9a2c8.json         { type: "extract_tasks", status: "consumed",
+    │                         result: { operations_applied: 2, ... } }
+    └── qf5b3e.json         { type: "progress_report", status: "consumed",
+                              result: { counts: {...}, overdue_count: 0 } }
+```
+
+### Which pattern does what
+
+Every piece of the conversation above comes from a specific project:
+
+| Moment in conversation | Pattern | Project |
+|---|---|---|
+| "Good morning, **Alex**" — remembers you across sessions | Memory | 4 |
+| Classifies "Log that Carol..." as bulk status update | Classification | 2 |
+| Responds **instantly** while parsing happens in background | Fire-and-forget | 8 |
+| "She's at ~28h of estimated work" — reads from `tasks/` | CRUD + tools | 1 |
+| "Plan tomorrow" — reasons through dependencies and capacity | Orchestrator / Thinking | 5, 6 |
+| Remembers Bob moved teams last week | Memory across sessions | 4, 7 |
+| Drafts standup report as background work | Fire-and-forget | 8 |
+
+By the end of Project 8, you'll have built exactly this. Projects 1-7 teach each piece in isolation so the composition in Project 8 feels obvious.
+
+---
+
+**Prerequisites:**
+```bash
+pnpm init
+pnpm add @anthropic-ai/sdk
+pnpm exec tsc --init  # set "target": "ES2022", "module": "Node16", "moduleResolution": "Node16"
+```
+
+> Using pnpm throughout. If you prefer npm or yarn, everything works the same — substitute `pnpm add` → `npm install` / `yarn add`, `pnpm exec` → `npx` / `yarn exec`.
+
+```typescript
+// shared/client.ts — every project imports this
+import Anthropic from "@anthropic-ai/sdk";
+
+export const client = new Anthropic(); // reads ANTHROPIC_API_KEY from env
+export const MODEL = "claude-sonnet-4-6";
+```
+
+### Optional: a live dashboard for watching your data change
+
+Highly recommended. Every project writes JSON documents to `./data/`. Running a small dashboard in a second terminal lets you *see* tasks, notes, memories, and queue items update in real time while you chat with your agent — much more satisfying than inspecting files by hand.
+
+Don't build it yourself. Paste the prompt below into Claude Code (or claude.ai) in a new directory called `dashboard/`, and let it generate the whole thing:
+
+```
+Build me a minimal live dashboard that shows everything in a Firestore-style document
+store living on disk as JSON files under `../data/` (the parent project's data folder).
+
+Keep it as simple as possible — the goal is to see all the data, not to look fancy.
+
+Tech:
+- React + Vite for the frontend.
+- Node.js + Express + chokidar for the backend, on port 3737.
+- Backend watches ../data/ recursively and pushes changes to the frontend over WebSocket.
+- On client connect, backend reads the whole tree and sends it.
+- On any file change/add/delete, backend sends an update.
+- Minimal styling — basic CSS or Tailwind via CDN is fine. No animations, no kanban, no
+  color coding required. Just render the data clearly.
+
+Frontend:
+- One page. A top-level section per collection found in ../data/.
+- For each collection: a heading (the collection path) and a list of its documents.
+- Each document: its ID and the raw JSON rendered in a <pre> block is fine.
+- Subcollections (e.g. tasks/{id}/notes/) render as nested sections under their parent.
+- A tiny "live" indicator at the top that pulses when an update arrives.
+
+Expected collections (some may be empty — render nothing for empty ones):
+tasks, tasks/{id}/notes, projects, projects/{id}/notes, team, memories,
+sessions, task_queue, users/{userId}/daily.
+
+Use pnpm (pnpm init, pnpm add, pnpm run dev). Include a README.md with install + run
+instructions. Assume ../data/ is populated by the parent project's runs — the dashboard
+only reads.
+
+Keep it small. Prefer fewer files and less code over anything clever.
+```
+
+Run it in a second terminal: the 8 projects write to `./data/` as you chat with them, and the dashboard picks up every change instantly. Zero coupling — the dashboard doesn't import any project code, it just reads files.
+
+---
+
+## Shared: The Document Store
+
+Before starting the projects, create this Firestore-style document store. It mimics Firestore's `collection("x").doc("y").set(data)` pattern but stores everything as local JSON files. When you're ready for production, swap this for the real Firestore SDK — the interface is the same.
+
+```typescript
+// shared/store.ts
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "fs";
+import { join } from "path";
+import { randomUUID } from "crypto";
+
+const DATA_DIR = "./data";
+
+interface DocSnapshot<T = Record<string, unknown>> {
+  id: string;
+  exists: boolean;
+  data: () => T | undefined;
+}
+
+interface QuerySnapshot<T = Record<string, unknown>> {
+  docs: DocSnapshot<T>[];
+  empty: boolean;
+}
+
+class DocRef<T = Record<string, unknown>> {
+  constructor(
+    private collectionPath: string,
+    public id: string,
+  ) {}
+
+  private get filePath(): string {
+    return join(DATA_DIR, this.collectionPath, `${this.id}.json`);
+  }
+
+  async get(): Promise<DocSnapshot<T>> {
+    if (!existsSync(this.filePath)) {
+      return { id: this.id, exists: false, data: () => undefined };
+    }
+    const raw = JSON.parse(readFileSync(this.filePath, "utf-8"));
+    return { id: this.id, exists: true, data: () => raw as T };
+  }
+
+  async set(data: T): Promise<void> {
+    const dir = join(DATA_DIR, this.collectionPath);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(this.filePath, JSON.stringify(data, null, 2));
+  }
+
+  async update(fields: Partial<T>): Promise<void> {
+    const snap = await this.get();
+    const existing = snap.data() ?? ({} as T);
+    await this.set({ ...existing, ...fields } as T);
+  }
+
+  async delete(): Promise<void> {
+    if (existsSync(this.filePath)) unlinkSync(this.filePath);
+  }
+}
+
+class CollectionRef<T = Record<string, unknown>> {
+  constructor(private path: string) {}
+
+  doc(id: string): DocRef<T> {
+    return new DocRef<T>(this.path, id);
+  }
+
+  async add(data: T): Promise<DocRef<T>> {
+    const id = randomUUID().slice(0, 8);
+    const ref = this.doc(id);
+    await ref.set(data);
+    return ref;
+  }
+
+  async get(): Promise<QuerySnapshot<T>> {
+    const dir = join(DATA_DIR, this.path);
+    if (!existsSync(dir)) return { docs: [], empty: true };
+    const files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+    const docs = files.map((f) => {
+      const id = f.replace(".json", "");
+      const raw = JSON.parse(readFileSync(join(dir, f), "utf-8"));
+      return { id, exists: true, data: () => raw as T } as DocSnapshot<T>;
+    });
+    return { docs, empty: docs.length === 0 };
+  }
+}
+
+class DocumentStore {
+  collection<T = Record<string, unknown>>(name: string): CollectionRef<T> {
+    return new CollectionRef<T>(name);
+  }
+}
+
+export const db = new DocumentStore();
+```
+
+**Usage looks just like Firestore:**
+```typescript
+// Create a task
+await db.collection("tasks").doc("task-1").set({
+  title: "Fix the auth bug",
+  status: "todo",
+  priority: "high",
+  due_date: "2026-04-24",
+});
+
+// Read a task
+const snap = await db.collection("tasks").doc("task-1").get();
+if (snap.exists) console.log(snap.data());
+
+// Add with auto-ID
+const ref = await db.collection("tasks").add({
+  title: "Review PR #42",
+  status: "todo",
+  priority: "medium",
+});
+
+// Update (merge fields — doesn't overwrite other fields)
+await db.collection("tasks").doc("task-1").update({ status: "in_progress" });
+
+// List all tasks
+const all = await db.collection("tasks").get();
+all.docs.forEach((d) => console.log(d.id, d.data()));
+
+// Subcollections work too — notes attached to a task
+await db.collection("tasks/task-1/notes").add({
+  content: "Found the root cause — race condition in the session middleware",
+  author: "alex",
+  created_at: new Date().toISOString(),
+});
+
+// Delete
+await db.collection("tasks").doc("task-1").delete();
+```
+
+### Core shapes used across all projects
+
+```typescript
+// shared/types.ts
+export interface Task {
+  title: string;
+  description?: string;
+  status: "todo" | "in_progress" | "review" | "blocked" | "done";
+  priority: "low" | "medium" | "high" | "critical";
+  due_date?: string;            // ISO 8601, e.g. "2026-04-24"
+  assignee?: string;            // team member ID
+  project_id?: string;
+  tags?: string[];
+  estimated_hours?: number;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface Note {
+  content: string;
+  author: string;
+  created_at: string;
+}
+
+export interface Project {
+  name: string;
+  description: string;
+  owner: string;
+  start_date: string;
+  end_date?: string;
+  status: "planning" | "active" | "on_hold" | "completed";
+}
+
+export interface TeamMember {
+  name: string;
+  role: string;                 // "Backend Engineer", "Designer", etc.
+  email: string;
+  capacity_hours_per_week?: number;
+}
+```
+
+### How `shared/` grows
+
+These three files (`client.ts`, `store.ts`, `types.ts`) exist from day one. Every project after that adds **exactly one new module to `shared/`** and reuses everything that came before. By Project 8, `shared/` IS the PM assistant — each `project-N/main.ts` is a thin demo (~40-80 lines) that wires together the newly-added module alongside earlier ones.
+
+```
+shared/
+  client.ts, store.ts, types.ts         ← exist from day 1
+  tool-loop.ts                          ← added in Project 1
+  classifier.ts                         ← added in Project 2
+  vision-extractor.ts                   ← added in Project 3
+  memory.ts                             ← added in Project 4
+  orchestrator.ts                       ← added in Project 5
+  roadmap-generator.ts                  ← added in Project 6
+  compacting-chat.ts                    ← added in Project 7
+  task-queue.ts, workers.ts, agent.ts   ← added in Project 8
+```
+
+Each project opens with a **"What's new and what's reused"** callout so you always know which parts of `shared/` you're building vs. leveraging. Project 8's `main.ts` is pure wiring: it imports from every previous project's shared module and composes them into the full app.
+
+---
+
+## Project 1: The Task Manager (Tool-Call Loop + CRUD)
+
+**Pattern:** `tool_use/customer_service_agent.ipynb`
+**What you learn:** How Claude calls your functions, the tool-call loop, tool schemas
+**Time:** 3-4 hours
+
+### What's new and what's reused
+
+- **New in `shared/`: `tool-loop.ts`** — a generic, reusable "Claude + tools" chat engine. Every later project imports this unchanged.
+- **Reuses from `shared/`:** `client.ts`, `store.ts`, `types.ts`.
+
+### The idea
+
+Build a CLI chatbot that manages tasks. You talk to it naturally ("Add a task to fix the login bug, high priority, due Friday") and it calls your CRUD functions to create/read/update/delete tasks in the document store. Notes live in a subcollection per task.
+
+This is the mechanical foundation of the entire PM assistant. Once you build `shared/tool-loop.ts`, every later project gets it for free.
+
+### Step 1: Build the reusable tool loop
+
+`shared/tool-loop.ts` is the engine. It takes a tool schema array, a dispatcher that knows how to execute each tool name, and a system prompt — and runs the classic "Claude responds → execute tool → feed result back → repeat until done" loop.
+
+This file is **domain-neutral**. It knows nothing about tasks, nutrition, memory, or anything else. Projects 2, 4, 5, 8 all import this same `runTurn` function without modification. That's the whole point of Option A: build once, compose forever.
+
+```typescript
+// shared/tool-loop.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { client, MODEL } from "./client";
+
+export type ToolDispatcher = (
+  name: string,
+  input: Record<string, unknown>,
+) => Promise<unknown>;
+
+export interface AgentConfig {
+  tools: Anthropic.Tool[];
+  dispatcher: ToolDispatcher;
+  system: string;
+  model?: string;
+  maxTokens?: number;
+  onToolCall?: (name: string, input: Record<string, unknown>) => void;
+}
+
+export async function runTurn(
+  userMessage: string,
+  history: Anthropic.MessageParam[],
+  config: AgentConfig,
+): Promise<string> {
+  history.push({ role: "user", content: userMessage });
+
+  let response = await client.messages.create({
+    model: config.model ?? MODEL,
+    max_tokens: config.maxTokens ?? 1024,
+    system: config.system,
+    tools: config.tools,
+    messages: history,
+  });
+
+  // THE LOOP: keep going while Claude wants to call tools
+  while (response.stop_reason === "tool_use") {
+    const toolUse = response.content.find(
+      (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
+    )!;
+
+    config.onToolCall?.(toolUse.name, toolUse.input as Record<string, unknown>);
+
+    const result = await config.dispatcher(
+      toolUse.name,
+      toolUse.input as Record<string, unknown>,
+    );
+
+    history.push({ role: "assistant", content: response.content });
+    history.push({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: toolUse.id,
+          content: JSON.stringify(result),
+        },
+      ],
+    });
+
+    response = await client.messages.create({
+      model: config.model ?? MODEL,
+      max_tokens: config.maxTokens ?? 1024,
+      system: config.system,
+      tools: config.tools,
+      messages: history,
+    });
+  }
+
+  const textBlock = response.content.find(
+    (b): b is Anthropic.TextBlock => b.type === "text",
+  );
+  history.push({ role: "assistant", content: response.content });
+  return textBlock?.text ?? "";
+}
+```
+
+The contract:
+- Caller supplies `tools` schemas, a `dispatcher` to execute tools by name, and a `system` prompt
+- Caller owns the `history` array — `runTurn` mutates it in place so the caller can keep a session alive across multiple user messages
+- `onToolCall` is an optional hook for logging/debugging (Project 1 uses it to print tool calls; Project 8 uses it to log background-queue events)
+
+Do **not** put task-specific logic in here. Keep it tiny and generic.
+
+### Step 2: Define CRUD functions against the document store
+
+```typescript
+// project-1/tasks.ts
+import { db } from "../shared/store";
+import type { Task, Note } from "../shared/types";
+
+const tasks = db.collection<Task>("tasks");
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+export async function createTask(input: {
+  title: string;
+  description?: string;
+  priority?: Task["priority"];
+  due_date?: string;
+  assignee?: string;
+  project_id?: string;
+  tags?: string[];
+  estimated_hours?: number;
+}) {
+  const task: Task = {
+    title: input.title,
+    description: input.description,
+    status: "todo",
+    priority: input.priority ?? "medium",
+    due_date: input.due_date,
+    assignee: input.assignee,
+    project_id: input.project_id,
+    tags: input.tags,
+    estimated_hours: input.estimated_hours,
+    created_at: now(),
+    updated_at: now(),
+  };
+  const ref = await tasks.add(task);
+  return { id: ref.id, status: "created", task };
+}
+
+export async function getTask(input: { task_id?: string; title?: string }) {
+  if (input.task_id) {
+    const snap = await tasks.doc(input.task_id).get();
+    if (snap.exists) return { id: snap.id, ...snap.data() };
+  }
+  if (input.title) {
+    const all = await tasks.get();
+    const match = all.docs.find((d) =>
+      d.data()!.title.toLowerCase().includes(input.title!.toLowerCase()),
+    );
+    if (match) return { id: match.id, ...match.data() };
+  }
+  return { error: "Task not found" };
+}
+
+export async function updateTask(input: {
+  task_id: string;
+  title?: string;
+  description?: string;
+  status?: Task["status"];
+  priority?: Task["priority"];
+  due_date?: string;
+  assignee?: string;
+  project_id?: string;
+}) {
+  const { task_id, ...fields } = input;
+  const snap = await tasks.doc(task_id).get();
+  if (!snap.exists) return { error: "Task not found" };
+
+  const updates = Object.fromEntries(
+    Object.entries(fields).filter(([_, v]) => v !== undefined),
+  );
+
+  // Auto-stamp completed_at when transitioning to done
+  if (updates.status === "done") {
+    (updates as Partial<Task>).completed_at = now();
+  }
+  (updates as Partial<Task>).updated_at = now();
+
+  await tasks.doc(task_id).update(updates as Partial<Task>);
+  const updated = await tasks.doc(task_id).get();
+  return { status: "updated", task: updated.data() };
+}
+
+export async function deleteTask(input: { task_id: string }) {
+  const snap = await tasks.doc(input.task_id).get();
+  if (!snap.exists) return { error: "Task not found" };
+  await tasks.doc(input.task_id).delete();
+  return { status: "deleted", task: snap.data() };
+}
+
+export async function listTasks(input: {
+  status?: Task["status"];
+  assignee?: string;
+  due_before?: string;
+}) {
+  const all = await tasks.get();
+  let results = all.docs.map((d) => ({ id: d.id, ...d.data()! }));
+
+  if (input.status) results = results.filter((t) => t.status === input.status);
+  if (input.assignee) results = results.filter((t) => t.assignee === input.assignee);
+  if (input.due_before) {
+    results = results.filter((t) => t.due_date && t.due_date <= input.due_before!);
+  }
+
+  return results;
+}
+
+export async function addNoteToTask(input: {
+  task_id: string;
+  content: string;
+  author?: string;
+}) {
+  const snap = await tasks.doc(input.task_id).get();
+  if (!snap.exists) return { error: "Task not found" };
+
+  const notes = db.collection<Note>(`tasks/${input.task_id}/notes`);
+  const ref = await notes.add({
+    content: input.content,
+    author: input.author ?? "user",
+    created_at: now(),
+  });
+
+  // Bump updated_at on parent task
+  await tasks.doc(input.task_id).update({ updated_at: now() });
+
+  return { status: "note_added", note_id: ref.id, content: input.content };
+}
+```
+
+### Step 3: Define tool schemas
+
+This is the contract between Claude and your functions. Claude reads these schemas to know what it can call and what arguments to pass. These are project-specific (they describe tasks, not arbitrary tools), so they live in `project-1/`, not `shared/`.
+
+```typescript
+// project-1/tools.ts
+import Anthropic from "@anthropic-ai/sdk";
+
+export const tools: Anthropic.Tool[] = [
+  {
+    name: "create_task",
+    description:
+      "Create a new task. Use when the user wants to add, create, or log a new task.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        title: { type: "string", description: "Short task title" },
+        description: { type: "string", description: "Longer description of the task" },
+        priority: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Task priority (defaults to medium)",
+        },
+        due_date: {
+          type: "string",
+          description:
+            "ISO date (YYYY-MM-DD). Convert relative dates like 'Friday' or 'next week' to absolute dates before passing.",
+        },
+        assignee: { type: "string", description: "Name or ID of the assignee" },
+        project_id: { type: "string", description: "ID of the parent project" },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Tags like 'bug', 'frontend', 'auth'",
+        },
+        estimated_hours: { type: "number", description: "Estimated hours to complete" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "get_task",
+    description: "Look up a task by ID or title (partial match).",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        task_id: { type: "string", description: "The task's unique ID" },
+        title: { type: "string", description: "Search by title (partial match)" },
+      },
+    },
+  },
+  {
+    name: "update_task",
+    description:
+      "Update fields on an existing task. Use to change status, priority, due date, or assignee.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        task_id: { type: "string", description: "The task's unique ID" },
+        title: { type: "string" },
+        description: { type: "string" },
+        status: {
+          type: "string",
+          enum: ["todo", "in_progress", "review", "blocked", "done"],
+        },
+        priority: { type: "string", enum: ["low", "medium", "high", "critical"] },
+        due_date: { type: "string", description: "ISO date (YYYY-MM-DD)" },
+        assignee: { type: "string" },
+        project_id: { type: "string" },
+      },
+      required: ["task_id"],
+    },
+  },
+  {
+    name: "delete_task",
+    description: "Delete a task by ID.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        task_id: { type: "string", description: "The task's unique ID" },
+      },
+      required: ["task_id"],
+    },
+  },
+  {
+    name: "list_tasks",
+    description:
+      "List tasks, optionally filtered by status, assignee, or due-before date.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        status: {
+          type: "string",
+          enum: ["todo", "in_progress", "review", "blocked", "done"],
+        },
+        assignee: { type: "string" },
+        due_before: {
+          type: "string",
+          description:
+            "ISO date (YYYY-MM-DD). Returns tasks due on or before this date.",
+        },
+      },
+    },
+  },
+  {
+    name: "add_note_to_task",
+    description:
+      "Add a note to a task. Notes are stored in a subcollection on the task.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        task_id: { type: "string" },
+        content: { type: "string", description: "The note content" },
+        author: { type: "string", description: "Who wrote the note (defaults to 'user')" },
+      },
+      required: ["task_id", "content"],
+    },
+  },
+];
+```
+
+### Step 4: Wire it up — the thin `main.ts`
+
+Now `main.ts` is a small wiring file. It builds a dispatcher map, constructs the system prompt, and hands everything to `runTurn`. The tool-call loop itself lives in `shared/tool-loop.ts` — here we just compose.
+
+```typescript
+// project-1/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools } from "./tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "./tasks";
+
+const SYSTEM = `You are a project management assistant. Use the tools to manage tasks.
+
+IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates (like "Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- If a task reference is ambiguous ("the auth bug"), use list_tasks or get_task by title
+  to find it, then act on the correct ID.`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("Task Manager (type 'quit' to exit)\n");
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: SYSTEM,
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+    console.log(`Bot: ${reply}\n`);
+  }
+  rl.close();
+}
+
+main();
+```
+
+That's it — about 50 lines of wiring. The work is factored across three files:
+
+| File | Role | Reused by |
+|---|---|---|
+| `shared/tool-loop.ts` | Generic Claude + tools engine | Every later project |
+| `project-1/tasks.ts` | Domain logic (CRUD against Firestore-style store) | Project 8 (worker) |
+| `project-1/tools.ts` | Tool schemas (Claude-facing contract) | Project 8 reuses schemas |
+
+The beauty: when you get to Project 4, you'll write `shared/memory.ts` that exports `memoryTools` and `dispatchMemory`, then `project-4/main.ts` will look almost identical to this one — same `runTurn`, different tool/dispatcher pair.
+
+### Try these conversations
+
+```
+You: Add a task to fix the login bug, high priority, due Friday
+You: Also add "Review PR #42", assigned to Alice, medium priority
+You: Show me all my high priority tasks
+You: What's due this week?
+You: Mark the login bug as in progress
+You: Add a note to that task: root cause is a race condition in session middleware
+You: Now mark it as done
+```
+
+### What to notice
+
+1. Claude reads the tool schemas and picks the right function based on your natural language — you never name the tool yourself.
+2. The `while (response.stop_reason === "tool_use")` loop fires **multiple tools in a single turn** when needed. Say "Mark the login bug as done" and watch the log: `list_tasks` runs first to find the ID, then `update_task` runs to change the status, all before you see a reply.
+3. You never told Claude the task IDs — it looks them up by partial title match via `get_task` or `list_tasks`.
+4. Relative dates ("Friday", "next week") come back as absolute ISO dates because the system prompt tells Claude to convert them using today's date.
+5. Notes live in a subcollection at `data/tasks/{id}/notes/`. Open the file on disk — the nested directory structure matches what a real Firestore backend would hold.
+6. The tool schemas (`project-1/tools.ts`) are the contract between Claude and your code. Nothing else drives tool selection — no routing rules, no regex, just the schema descriptions.
+7. `main.ts` is about 50 lines. The tool-call loop — the part that's actually tricky — lives in `shared/tool-loop.ts` and is generic: it knows nothing about tasks.
+8. The `ToolDispatcher` type is just `(name, input) => Promise<unknown>`. Any async function can plug in — no framework, no magic.
+
+### What you can do now
+
+After running Project 1, you have a working task manager driven by natural language. You can create, read, update, and delete tasks, add notes, filter by status / assignee / due date, and Claude handles ID lookups and date parsing for you.
+
+#### Example session
+
+```
+You: Add a task to fix the login bug, critical, due Friday
+  -> create_task({"title":"Fix the login bug","priority":"critical","due_date":"2026-04-24"})
+Bot: Created task a7f2c1 — "Fix the login bug" (critical, due 2026-04-24).
+
+You: Also add "Review PR #42", assigned to Alice, medium
+  -> create_task({"title":"Review PR #42","priority":"medium","assignee":"alice"})
+Bot: Created task b3d8e9 — "Review PR #42" (medium, assignee: alice).
+
+You: What's due this week?
+  -> list_tasks({"due_before":"2026-04-24"})
+Bot: One task due this week:
+     • a7f2c1: "Fix the login bug" — critical, due 2026-04-24
+
+You: Mark the login bug as in progress
+  -> list_tasks({"status":"todo"})
+  -> update_task({"task_id":"a7f2c1","status":"in_progress"})
+Bot: Moved "Fix the login bug" to in_progress.
+
+You: Add a note to it: root cause is a race condition in session middleware
+  -> add_note_to_task({"task_id":"a7f2c1","content":"root cause is a race condition..."})
+Bot: Added note to "Fix the login bug".
+
+You: Actually mark it as done
+  -> update_task({"task_id":"a7f2c1","status":"done"})
+Bot: Closed "Fix the login bug" — nice.
+
+You: Show me Alice's open tasks
+  -> list_tasks({"assignee":"alice"})
+Bot: Alice has 1 open task:
+     • b3d8e9: "Review PR #42" (medium)
+```
+
+Notice the "Mark the login bug as in progress" turn — Claude ran **two tools in sequence** (`list_tasks` to find the ID, then `update_task`) before replying. That's the tool-call loop in action.
+
+#### What's on disk
+
+After that session, `data/` looks like:
+
+```
+data/
+└── tasks/
+    ├── a7f2c1.json         { title: "Fix the login bug",
+    │                         status: "done", priority: "critical",
+    │                         due_date: "2026-04-24",
+    │                         completed_at: "2026-04-17T..." }
+    ├── a7f2c1/
+    │   └── notes/
+    │       └── n01.json    { content: "root cause is a race condition...",
+    │                         author: "user" }
+    └── b3d8e9.json         { title: "Review PR #42",
+                              status: "todo", priority: "medium",
+                              assignee: "alice" }
+```
+
+Every task is a document. Every note is a document in a subcollection on its parent task. Swap `shared/store.ts` for the Firestore SDK and this same structure lives in the cloud unchanged.
+
+### Stretch goals
+
+- Add a `search_tasks` tool that does fuzzy matching across title, description, and notes
+- Handle multi-step operations: "Move all of Alice's tasks to Bob" (needs list + update loop)
+- Add a `bulk_update_status` tool that updates many tasks at once
+- Add a `list_notes` tool that reads from the `tasks/{id}/notes` subcollection
+
+### Where this falls short — and what Project 2 fixes
+
+Try this: ask for a quick status update ("what's due today?") and then ask for a detailed weekly report ("give me a summary for Slack"). You'll get the same tone and format for both. The single system prompt treats every message the same — a jack-of-all-trades PM assistant.
+
+Project 2 introduces `shared/classifier.ts`: an intent classifier that labels each incoming message (task creation, progress query, reporting, planning, etc.) before it hits `runTurn`. Each intent gets its own specialist prompt tuned for that purpose — concise for status updates, structured for reports, analytical for planning. Same `runTurn`, same tools, smarter upstream steering.
+
+---
+
+## Project 2: The Request Router (Classification + Routing)
+
+**Patterns:** `capabilities/classification/guide.ipynb` + `patterns/agents/basic_workflows.ipynb`
+**What you learn:** Intent classification, prompt chaining, routing to specialized handlers
+**Time:** 3-4 hours
+
+### The idea
+
+Build a system that classifies incoming PM requests and routes them to specialized handler prompts. You'll implement three levels of classification accuracy (simple, few-shot, chain-of-thought) and see the difference.
+
+This teaches you how your main PM agent will classify user intent and route to the right sub-agent.
+
+### Step 1: Define categories and specialist prompts
+
+```typescript
+// project-2/categories.ts
+export const CATEGORIES = `
+<categories>
+    <category>
+        <label>Task Creation</label>
+        <description>User wants to add, create, or log one or more new tasks</description>
+    </category>
+    <category>
+        <label>Status Update</label>
+        <description>User wants to change the status of a task (done, in progress, blocked)</description>
+    </category>
+    <category>
+        <label>Progress Query</label>
+        <description>User asks about progress, sprint status, or what's remaining</description>
+    </category>
+    <category>
+        <label>Planning</label>
+        <description>User wants help deciding what to work on, prioritizing, or planning a sprint</description>
+    </category>
+    <category>
+        <label>Reporting</label>
+        <description>User wants a summary, weekly report, or export</description>
+    </category>
+    <category>
+        <label>General Chat</label>
+        <description>Casual conversation, clarifying questions, or general PM advice</description>
+    </category>
+</categories>`;
+
+export const FEW_SHOT_EXAMPLES = `
+<examples>
+    <example><message>"Add a task to update the docs"</message><label>Task Creation</label></example>
+    <example><message>"I finished the auth refactor"</message><label>Status Update</label></example>
+    <example><message>"How's the sprint going?"</message><label>Progress Query</label></example>
+    <example><message>"What should I work on next?"</message><label>Planning</label></example>
+    <example><message>"Give me a weekly summary"</message><label>Reporting</label></example>
+    <example><message>"Thanks!"</message><label>General Chat</label></example>
+    <example><message>"Move the onboarding task to next sprint"</message><label>Status Update</label></example>
+    <example><message>"Are we going to hit the deadline?"</message><label>Progress Query</label></example>
+    <example><message>"Let's plan tomorrow"</message><label>Planning</label></example>
+</examples>`;
+
+export const SPECIALIST_PROMPTS: Record<string, string> = {
+  "task creation": `You are a task-creation specialist. When the user describes work to do:
+1. Break it into discrete tasks if necessary (one task per actionable item)
+2. Infer sensible defaults: priority, estimated hours, tags
+3. Convert relative dates to absolute ISO dates
+4. Confirm what you've queued for creation before finishing
+Be precise and concise.`,
+
+  "status update": `You are a status-update specialist. When the user reports progress:
+1. Identify the exact task being updated
+2. Apply the new status (done, in_progress, blocked, review)
+3. If status=blocked, ask for a brief reason and add it as a note
+4. Confirm with the new state
+Be warm but brief.`,
+
+  "progress query": `You are a progress analyst. When the user asks about progress:
+1. Summarize by status counts (X done, Y in progress, Z blocked)
+2. Highlight anything due soon or overdue
+3. Flag risks (blockers, too many in progress, stalled tasks)
+4. End with a concrete observation or recommendation
+Be data-driven but readable.`,
+
+  planning: `You are a planning specialist. When the user wants to plan:
+1. Ask about the time horizon if not clear (today, sprint, roadmap)
+2. Consider priority, deadlines, dependencies, and current workload
+3. Propose a specific ordering with reasoning
+4. Keep the proposal short and scannable
+Be decisive — users come here for recommendations, not more questions.`,
+
+  reporting: `You are a reporting specialist. When the user wants a report:
+1. Structure: completed, in progress, blocked, upcoming
+2. Include counts and any notable patterns (e.g. "3 tasks slipped past due")
+3. Keep it executive-scannable — bullet points, no paragraphs
+4. End with a one-line bottom line
+Be concise and professional.`,
+
+  "general chat": `You are a friendly PM assistant. Keep it conversational.
+Answer questions, offer encouragement, share PM best practices when relevant.
+Be warm but brief — users come back to work quickly.`,
+};
+```
+
+### Step 2: Three classifiers — simple, few-shot, chain-of-thought
+
+```typescript
+// project-2/classifiers.ts
+import { client, MODEL } from "../shared/client";
+import { CATEGORIES, FEW_SHOT_EXAMPLES } from "./categories";
+
+export async function classifySimple(message: string): Promise<string> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 100,
+    temperature: 0,
+    messages: [
+      {
+        role: "user",
+        content: `Classify this message into one of these categories:\n${CATEGORIES}\n\nMessage: "${message}"\n\nRespond with just the category label.`,
+      },
+      { role: "assistant", content: "<category>" },
+    ],
+    stop_sequences: ["</category>"],
+  });
+  const block = response.content[0];
+  return block.type === "text" ? block.text.trim() : "";
+}
+
+export async function classifyFewShot(message: string): Promise<string> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 100,
+    temperature: 0,
+    messages: [
+      {
+        role: "user",
+        content: `Classify this message into one of these categories:\n${CATEGORIES}\n\nUse these examples as reference:\n${FEW_SHOT_EXAMPLES}\n\nMessage: "${message}"\n\nRespond with just the category label.`,
+      },
+      { role: "assistant", content: "<category>" },
+    ],
+    stop_sequences: ["</category>"],
+  });
+  const block = response.content[0];
+  return block.type === "text" ? block.text.trim() : "";
+}
+
+export async function classifyCot(message: string): Promise<string> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 400,
+    temperature: 0,
+    messages: [
+      {
+        role: "user",
+        content: `Classify this message into one of these categories:\n${CATEGORIES}\n\nUse these examples as reference:\n${FEW_SHOT_EXAMPLES}\n\nMessage: "${message}"\n\nFirst reason step-by-step about which category fits best, then give your answer.\nUse this format:\n\n<response>\n    <reasoning>Your step-by-step analysis</reasoning>\n    <category>The category label</category>\n</response>`,
+      },
+      { role: "assistant", content: "<response>\n    <reasoning>" },
+    ],
+    stop_sequences: ["</category>"],
+  });
+
+  const block = response.content[0];
+  if (block.type !== "text") return "";
+  const match = block.text.match(/<category>\s*(.*)/);
+  return match ? match[1].trim() : block.text.trim();
+}
+```
+
+### Step 3: The router
+
+```typescript
+// project-2/main.ts
+import { client, MODEL } from "../shared/client";
+import { SPECIALIST_PROMPTS } from "./categories";
+import { classifySimple, classifyFewShot, classifyCot } from "./classifiers";
+
+async function route(message: string): Promise<string> {
+  const category = await classifyCot(message);
+  console.log(`  [Classified as: ${category}]`);
+
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ?? SPECIALIST_PROMPTS["general chat"];
+
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 500,
+    system: specialist,
+    messages: [{ role: "user", content: message }],
+  });
+
+  const block = response.content[0];
+  return block.type === "text" ? block.text : "";
+}
+
+async function main() {
+  const testMessages = [
+    "I'm worried we won't finish the auth work in time",
+    "Add a bug for the intermittent 500s on login",
+    "Move the onboarding flow to next sprint and mark the API rework as done",
+    "What's left for today?",
+    "Plan my week",
+    "Give me a summary I can paste into Slack for standup",
+  ];
+
+  console.log("=== Comparing classifiers ===\n");
+  for (const msg of testMessages) {
+    console.log(`Message: "${msg}"`);
+    const [simple, fewShot, cot] = await Promise.all([
+      classifySimple(msg),
+      classifyFewShot(msg),
+      classifyCot(msg),
+    ]);
+    console.log(`  Simple:   ${simple}`);
+    console.log(`  Few-shot: ${fewShot}`);
+    console.log(`  CoT:      ${cot}\n`);
+  }
+
+  console.log("\n=== Full routed responses ===\n");
+  for (const msg of testMessages.slice(0, 3)) {
+    console.log(`You: "${msg}"`);
+    console.log(`Bot: ${await route(msg)}\n`);
+  }
+}
+
+main();
+```
+
+### What to notice
+
+1. The simple classifier struggles with ambiguous messages ("I'm worried we won't finish..." could be Progress Query OR Planning)
+2. Few-shot examples anchor Claude's understanding of category boundaries
+3. Chain-of-thought forces reasoning, catching edge cases the simple version misses
+4. The two-stage pattern (classify then route) separates concerns cleanly
+5. Prefilling with `<category>` and using `stop_sequences` gives clean, parseable output
+6. The three classifiers run in `Promise.all` — parallel API calls for faster comparison
+7. Multi-intent messages like "Move the onboarding flow to next sprint AND mark the API rework as done" will classify as a single intent (probably Status Update). That's a real limitation of pure classification — splitting is not what this project does.
+
+### Run this right now
+
+Run `project-2/main.ts`. You'll see the same six test messages classified by all three classifiers side by side, then routed through specialist prompts. Try replacing the test messages with your own.
+
+Ask for "a short status report I can paste into Slack" — it comes back structured, bulleted, executive-scannable. Now ask "what should I focus on today?" — totally different tone, decisive, planning-flavored.
+
+**New vs. Project 1:** Project 1 used one system prompt for every message, so a quick status check and a detailed report came back in the same jack-of-all-trades tone. Now the prompt changes per intent — reports are crisp, planning is decisive, status updates are brief. Same tools could sit behind this, but the *voice* fits the request.
+
+### Stretch goals
+
+- Add a confidence score: have the CoT classifier output 0-1 confidence alongside the category
+- Multi-intent handling: split messages with "and" into separate classifications
+- Use Haiku for classification (cheaper) and Sonnet for the specialist response (better quality)
+- Measure accuracy: build a test set of 50 messages with known labels, compare classifier scores
+
+---
+
+## Project 3: The Whiteboard Scanner (Vision + Structured Extraction)
+
+**Patterns:** `tool_use/vision_with_tools.ipynb` + `multimodal/best_practices_for_vision.ipynb`
+**What you learn:** Passing images to Claude, using tool schemas to force structured output, writing results to Firestore docs
+**Time:** 3-4 hours
+
+### The idea
+
+Take a photo of a whiteboard, a sticky-note wall, a handwritten TODO list, or a screenshot of meeting notes — and get back a fully structured array of tasks ready to write to the document store. Claude is forced to return guaranteed-structure JSON via a tool schema.
+
+This is the fastest way to turn a planning-session artifact into actionable tasks.
+
+### Step 1: The extraction tool schema
+
+```typescript
+// project-3/tools.ts
+import Anthropic from "@anthropic-ai/sdk";
+
+export const taskExtractionTool: Anthropic.Tool = {
+  name: "extract_tasks_from_image",
+  description:
+    "Extracts actionable tasks from an image of a whiteboard, sticky notes, " +
+    "meeting notes, or handwritten TODO list.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      source_description: {
+        type: "string",
+        description: "What kind of artifact this is (whiteboard, sticky notes, etc.)",
+      },
+      tasks: {
+        type: "array",
+        description: "All actionable tasks identified in the image",
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short task title" },
+            description: {
+              type: "string",
+              description: "Longer description if context is visible",
+            },
+            priority: {
+              type: "string",
+              enum: ["low", "medium", "high", "critical"],
+              description: "Inferred from visual cues (stars, colors, underlines)",
+            },
+            due_date: {
+              type: "string",
+              description: "ISO date if a deadline is visible, otherwise omit",
+            },
+            assignee: {
+              type: "string",
+              description: "Name if written next to the task, otherwise omit",
+            },
+            tags: {
+              type: "array",
+              items: { type: "string" },
+              description: "Tags inferred from visual grouping (column headers, color)",
+            },
+            notes: {
+              type: "string",
+              description: "Any supporting context visible near this task",
+            },
+          },
+          required: ["title"],
+        },
+      },
+      confidence: {
+        type: "string",
+        enum: ["high", "medium", "low"],
+        description: "How confident you are in the extraction",
+      },
+      caveats: {
+        type: "string",
+        description: "Anything unreadable, ambiguous, or potentially missed",
+      },
+    },
+    required: ["source_description", "tasks", "confidence"],
+  },
+};
+```
+
+### Step 2: Extraction functions
+
+```typescript
+// project-3/extract.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { readFileSync } from "fs";
+import { client, MODEL } from "../shared/client";
+import { taskExtractionTool } from "./tools";
+
+interface ExtractedTask {
+  title: string;
+  description?: string;
+  priority?: "low" | "medium" | "high" | "critical";
+  due_date?: string;
+  assignee?: string;
+  tags?: string[];
+  notes?: string;
+}
+
+interface ExtractionResult {
+  source_description: string;
+  tasks: ExtractedTask[];
+  confidence: "high" | "medium" | "low";
+  caveats?: string;
+}
+
+function extractToolInput(response: Anthropic.Message): ExtractionResult | null {
+  const toolBlock = response.content.find(
+    (b): b is Anthropic.ToolUseBlock =>
+      b.type === "tool_use" && b.name === "extract_tasks_from_image",
+  );
+  return toolBlock ? (toolBlock.input as ExtractionResult) : null;
+}
+
+const ROLE_PROMPT =
+  "You are an expert project manager reviewing a meeting artifact. " +
+  "Your job is to extract EVERY actionable task visible. For each task, look for:\n" +
+  "- Assignees: names written next to or under the task\n" +
+  "- Deadlines: dates, days of the week, or urgency words (urgent, ASAP)\n" +
+  "- Priority signals: stars (⭐), underlines, exclamation marks, red color, ALL CAPS\n" +
+  "- Tags: column headers, color groups, or categories\n" +
+  "- Context: supporting text or arrows connecting tasks\n\n" +
+  "Before extracting, think step by step about what you see: layout, groupings, " +
+  "visual hierarchy. Then use the extract_tasks_from_image tool to record every task.\n\n" +
+  `Today's date is ${new Date().toISOString().split("T")[0]} — use this to resolve ` +
+  "relative dates (like 'Friday' or 'next week') to absolute ISO dates.";
+
+export async function extractFromImage(imagePath: string): Promise<ExtractionResult | null> {
+  const imageData = readFileSync(imagePath).toString("base64");
+  const ext = imagePath.split(".").pop()?.toLowerCase();
+  const mediaType = ext === "png" ? "image/png" : "image/jpeg";
+
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 2048,
+    tools: [taskExtractionTool],
+    tool_choice: { type: "tool", name: "extract_tasks_from_image" },
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: mediaType, data: imageData },
+          },
+          { type: "text", text: ROLE_PROMPT },
+        ],
+      },
+    ],
+  });
+
+  return extractToolInput(response);
+}
+
+// For learning without an actual image — use a text description
+export async function extractFromText(description: string): Promise<ExtractionResult | null> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 2048,
+    tools: [taskExtractionTool],
+    tool_choice: { type: "tool", name: "extract_tasks_from_image" },
+    messages: [
+      {
+        role: "user",
+        content:
+          `${ROLE_PROMPT}\n\nIn this case, you don't have an image — you have this text ` +
+          `description of what's on the artifact. Extract tasks from this description: "${description}"`,
+      },
+    ],
+  });
+
+  return extractToolInput(response);
+}
+```
+
+### Step 3: Write extracted tasks to the document store
+
+```typescript
+// project-3/main.ts
+import { db } from "../shared/store";
+import type { Task } from "../shared/types";
+import { extractFromText, extractFromImage } from "./extract";
+
+async function importFromArtifact(description: string) {
+  const result = await extractFromText(description);
+  if (!result) {
+    console.log("Failed to extract tasks");
+    return;
+  }
+
+  console.log(`\nSource: ${result.source_description}`);
+  console.log(`Confidence: ${result.confidence}`);
+  if (result.caveats) console.log(`Caveats: ${result.caveats}`);
+  console.log(`\nExtracted ${result.tasks.length} tasks:\n`);
+
+  const tasks = db.collection<Task>("tasks");
+  const now = new Date().toISOString();
+
+  for (const task of result.tasks) {
+    const ref = await tasks.add({
+      title: task.title,
+      description: task.description,
+      status: "todo",
+      priority: task.priority ?? "medium",
+      due_date: task.due_date,
+      assignee: task.assignee,
+      tags: task.tags,
+      created_at: now,
+      updated_at: now,
+    });
+
+    // If there are notes, attach them to the subcollection
+    if (task.notes) {
+      await db.collection(`tasks/${ref.id}/notes`).add({
+        content: task.notes,
+        author: "artifact_import",
+        created_at: now,
+      });
+    }
+
+    console.log(
+      `  [${ref.id}] ${task.title} ` +
+        `${task.assignee ? `→ ${task.assignee}` : ""} ` +
+        `${task.due_date ? `(due ${task.due_date})` : ""} ` +
+        `[${task.priority ?? "medium"}]`,
+    );
+  }
+}
+
+async function main() {
+  // Example 1: Handwritten TODO list on a whiteboard
+  await importFromArtifact(
+    `A handwritten whiteboard with three columns labeled TO DO, DOING, DONE.
+    In TO DO:
+    - "Fix login bug (URGENT - Alice)" with a red underline
+    - "Update API docs" with "Bob" written next to it
+    - "Refactor auth middleware" with "⭐⭐ by Friday" next to it
+    In DOING:
+    - "Design new onboarding flow (Carol)"
+    In DONE:
+    - "Set up CI pipeline"`,
+  );
+
+  // Example 2: Sticky notes from a planning session
+  await importFromArtifact(
+    `A photograph of a corkboard covered in colored sticky notes.
+    Yellow sticky notes (backlog):
+    - "Search filter on dashboard"
+    - "Dark mode toggle"
+    Pink sticky notes (this sprint):
+    - "Fix memory leak in worker - CRITICAL - Dave"
+    - "Migrate to new logging library"
+    Green sticky notes (nice to have):
+    - "Add keyboard shortcuts"`,
+  );
+
+  // Show the resulting tasks in the database
+  const all = await db.collection<Task>("tasks").get();
+  console.log(`\n=== Total tasks in database: ${all.docs.length} ===`);
+}
+
+main();
+```
+
+### What to notice
+
+1. `tool_choice: { type: "tool", name: "extract_tasks_from_image" }` forces Claude to call the tool — you get guaranteed JSON structure every time
+2. The role prompt ("expert project manager") and specific visual signals ("stars, underlines, color") measurably improve extraction
+3. "Think step by step" about visual hierarchy before extracting catches grouping signals (columns, colors)
+4. One API call → multiple tasks extracted → multiple documents written. Vision + tool = batch import.
+5. Notes from the artifact get attached as a subcollection — the PM context is preserved
+6. The same tool schema works for real images — just call `extractFromImage(path)` with a photo
+
+### Run this right now
+
+Run `project-3/main.ts`. It feeds two text descriptions of artifacts (a whiteboard with TO DO / DOING / DONE columns, and a sticky-note corkboard) and prints each extracted task with its inferred assignee, priority, and due date. Check `data/tasks/` after — the documents are really there, and red-underlined items came back as `critical`, starred items as `high`.
+
+Then swap `extractFromText(...)` for `extractFromImage("./my-whiteboard.jpg")` with an actual photo from your phone. Same code, real image.
+
+**New vs. Project 2:** Project 2 could route any text request to the right specialist, but everything had to arrive as text — you had to type out tasks one at a time. Now a single image (or a single planning-meeting paste) creates 8 tasks at once, with priorities, assignees, and due dates pulled from visual or contextual cues you never had to type.
+
+### Stretch goals
+
+- Try with real photos: snap your desk whiteboard, or screenshot a Trello board
+- Add a `review_before_save` mode: print extracted tasks, ask user to approve before writing
+- Add `confidence` to each task individually — let user triage low-confidence ones
+- Use the Haiku model for this — extraction is a job where Haiku is plenty good and 5x cheaper
+
+---
+
+## Project 4: The PM Memory Bot (Cross-Session Persistence)
+
+**Pattern:** `tool_use/memory_cookbook.ipynb`
+**What you learn:** The memory tool, cross-session learning, the distinction between authoritative data and learned understanding
+**Time:** 4-5 hours
+
+### The idea
+
+Build an assistant that remembers your team, your project conventions, and your personal preferences across sessions. End a conversation, start a new one — it still knows who Alice is and that your sprints are 2 weeks.
+
+Critical distinction: the `tasks/` collection is your **source of truth** (exact status, dates, assignments). Memory docs are the **agent's learned understanding** (context, patterns, preferences).
+
+### Step 1: Memory tools backed by the document store
+
+```typescript
+// project-4/memory.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { db } from "../shared/store";
+
+const memories = db.collection("memories");
+
+export async function memoryRead(input: { key?: string }): Promise<string> {
+  if (input.key) {
+    const snap = await memories.doc(input.key).get();
+    if (snap.exists) return JSON.stringify(snap.data(), null, 2);
+    return `No memory: ${input.key}`;
+  }
+  const all = await memories.get();
+  if (all.empty) return "No memories stored yet.";
+  return all.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return `- ${d.id}: ${(data.summary as string) ?? JSON.stringify(data).slice(0, 80)}`;
+    })
+    .join("\n");
+}
+
+export async function memoryWrite(input: {
+  key: string;
+  content: Record<string, unknown>;
+  summary: string;
+}): Promise<string> {
+  await memories.doc(input.key).set({
+    ...input.content,
+    summary: input.summary,
+    updated_at: new Date().toISOString(),
+  });
+  return `Saved memory: ${input.key}`;
+}
+
+export async function memoryUpdate(input: {
+  key: string;
+  fields: Record<string, unknown>;
+}): Promise<string> {
+  const snap = await memories.doc(input.key).get();
+  if (!snap.exists) return `No memory: ${input.key}`;
+  await memories.doc(input.key).update({
+    ...input.fields,
+    updated_at: new Date().toISOString(),
+  });
+  return `Updated memory: ${input.key}`;
+}
+
+export async function memoryDelete(input: { key: string }): Promise<string> {
+  await memories.doc(input.key).delete();
+  return `Deleted memory: ${input.key}`;
+}
+
+export const memoryTools: Anthropic.Tool[] = [
+  {
+    name: "memory_read",
+    description:
+      "Read a specific memory by key, or list all memories if no key given. " +
+      "ALWAYS call this at the start of a conversation to see what you know.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        key: {
+          type: "string",
+          description:
+            "Memory key (e.g. 'team_members', 'project_conventions'). Omit to list all.",
+        },
+      },
+    },
+  },
+  {
+    name: "memory_write",
+    description:
+      "Save a new memory document. Use to remember team info, project conventions, " +
+      "user preferences, or recurring themes. Do NOT use for task data — " +
+      "tasks belong in the tasks collection, not memory.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        key: {
+          type: "string",
+          description:
+            "Memory key. Conventions: 'team_members', 'project_conventions', 'user_preferences', 'recurring_themes'",
+        },
+        content: { type: "object", description: "Structured data to remember" },
+        summary: { type: "string", description: "One-line summary of this memory" },
+      },
+      required: ["key", "content", "summary"],
+    },
+  },
+  {
+    name: "memory_update",
+    description: "Merge specific fields into an existing memory document.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        key: { type: "string" },
+        fields: { type: "object", description: "Fields to merge in" },
+      },
+      required: ["key", "fields"],
+    },
+  },
+  {
+    name: "memory_delete",
+    description: "Delete a memory document that's no longer relevant.",
+    input_schema: {
+      type: "object" as const,
+      properties: { key: { type: "string" } },
+      required: ["key"],
+    },
+  },
+];
+```
+
+### Step 2: The chat loop with memory
+
+```typescript
+// project-4/main.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { client, MODEL } from "../shared/client";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "./memory";
+
+const SYSTEM = `You are a project management assistant with persistent memory across sessions.
+
+IMPORTANT BEHAVIORS:
+1. At the START of every conversation, call memory_read() with no key to see what you know
+   about this user's team, projects, and preferences.
+2. When you learn something durable, save it. Organize memories as:
+   - team_members: { name, role, skills, current_focus }[]
+   - project_conventions: sprint_length, standup_time, definition_of_done, naming_patterns
+   - user_preferences: communication style, report format, tone
+   - recurring_themes: observations like "auth work always takes longer than estimated"
+3. When the user corrects you ("Bob moved to frontend"), update the relevant memory.
+4. DO NOT store task data in memory — tasks live in the tasks collection (use those tools).
+   Memory is for CONTEXT and PATTERNS, not source-of-truth data.
+5. Reference memories naturally — don't recite them. "Oh right, Alice is on backend" is good;
+   "According to my team_members memory..." is not.
+
+Your goal is to build a working understanding of this team so each conversation picks up
+where the last one left off.`;
+
+type ToolInput = Record<string, unknown>;
+
+async function dispatchMemoryTool(name: string, input: ToolInput): Promise<string> {
+  const handlers: Record<string, (i: ToolInput) => Promise<string>> = {
+    memory_read: (i) => memoryRead(i as any),
+    memory_write: (i) => memoryWrite(i as any),
+    memory_update: (i) => memoryUpdate(i as any),
+    memory_delete: (i) => memoryDelete(i as any),
+  };
+  return handlers[name](input);
+}
+
+async function chatWithMemory(
+  userMessage: string,
+  history: Anthropic.MessageParam[],
+): Promise<string> {
+  history.push({ role: "user", content: userMessage });
+
+  let response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 1024,
+    system: SYSTEM,
+    tools: memoryTools,
+    messages: history,
+  });
+
+  while (response.stop_reason === "tool_use") {
+    const toolUse = response.content.find(
+      (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
+    )!;
+
+    console.log(`  [Memory: ${toolUse.name}(${JSON.stringify(toolUse.input)})]`);
+    const result = await dispatchMemoryTool(toolUse.name, toolUse.input as ToolInput);
+
+    history.push({ role: "assistant", content: response.content });
+    history.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: toolUse.id, content: result }],
+    });
+
+    response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 1024,
+      system: SYSTEM,
+      tools: memoryTools,
+      messages: history,
+    });
+  }
+
+  const text = response.content.find(
+    (b): b is Anthropic.TextBlock => b.type === "text",
+  );
+  history.push({ role: "assistant", content: response.content });
+  return text?.text ?? "";
+}
+
+async function runSession(messages: string[]) {
+  const history: Anthropic.MessageParam[] = [];
+  for (const msg of messages) {
+    console.log(`You: ${msg}`);
+    const reply = await chatWithMemory(msg, history);
+    console.log(`Bot: ${reply}\n`);
+  }
+  console.log("--- Session ended ---\n");
+}
+
+async function main() {
+  // Session 1: Introduce the team and conventions
+  await runSession([
+    "Hey! I'm Alex, the PM for Project Phoenix. Let me introduce the team.",
+    "Alice is our backend lead, she owns the auth service and the API gateway.",
+    "Bob does frontend, mostly React. He's also our accessibility champion.",
+    "Carol is a designer who pairs with Bob on UX. She's currently focused on the onboarding flow.",
+    "We run 2-week sprints, standup is at 9:30 daily. Definition of done includes tests + docs.",
+    "I prefer reports as short bullet lists, not paragraphs.",
+  ]);
+
+  // Session 2: Fresh start — the bot should recall everything
+  await runSession([
+    "Hi again! Can you remind me what you know about our team?",
+    "Who owns the auth work?",
+    "What's our sprint length?",
+  ]);
+
+  // Session 3: Corrections and updates
+  await runSession([
+    "Hey — small update: Bob moved to the platform team, he's no longer on frontend.",
+    "Also, we're piloting 1-week sprints starting next month.",
+    "What do you know about Bob now?",
+  ]);
+}
+
+main();
+```
+
+### What to notice
+
+1. Session 2 starts with an empty `history`, but Claude reads memory documents and knows everything
+2. Claude autonomously organizes memory into semantic keys (`team_members`, `project_conventions`) — without being told exactly how
+3. Corrections trigger `memory_update` (field merge), not `memory_write` (full overwrite) — preserves unrelated fields
+4. Check `data/memories/` on disk — the files are human-readable JSON, great for debugging
+5. The system prompt explicitly tells Claude NOT to store task data in memory. This is the critical distinction: memory = learned context, tasks/projects/team collections = source of truth
+6. When the user says "What do you know about Bob?", Claude reads `team_members`, not `tasks` — because memory is where durable facts about people live
+
+### Run this right now
+
+Run `project-4/main.ts`. You'll watch three separate sessions play out, each with its own fresh `history` array. Watch the `[Memory: memory_read(...)]` log lines — at the very top of session 2 and 3, the bot reads memory before saying anything, then greets you by name and references team details you only told it once.
+
+Open `data/memories/` on disk — you'll see `team_members.json`, `project_conventions.json`, `user_preferences.json` as human-readable files. Try editing one by hand, then start a new session — the bot sees your edits.
+
+**New vs. Project 3:** Projects 1-3 all started from zero every time you ran `main.ts`. Tell the bot your team on Monday, come back Tuesday — it knew nothing. Now the bot has continuity: team, conventions, preferences, and your corrections persist across runs. The `tasks` collection is still the source of truth for *what* needs doing; memory is the source of truth for *context about how you work*.
+
+### Stretch goals
+
+- Add timestamps to every learned fact and have Claude reference them ("You told me this last week")
+- Implement `memory_search` to find memories by field value ("who owns auth?")
+- Create a `session_log` memory that records key decisions per session
+- Combine with Project 1: the bot now manages tasks AND remembers context
+
+---
+
+## Project 5: The Sprint Planner (Orchestrator + Sub-agents)
+
+**Patterns:** `patterns/agents/orchestrator_workers.ipynb` + `patterns/agents/basic_workflows.ipynb`
+**What you learn:** Multi-agent delegation, parallel execution with Promise.all, result synthesis
+**Time:** 5-6 hours
+
+### The idea
+
+Sprint planning is hard because it's three jobs at once: figuring out who has capacity, deciding what's urgent, and understanding what depends on what. Build an assistant where a main orchestrator breaks the planning question into three briefs, runs three specialists in parallel, and synthesizes a unified sprint plan.
+
+### Step 1: Helper and specialists
+
+```typescript
+// project-5/agents.ts
+import { client, MODEL } from "../shared/client";
+
+export async function llmCall(prompt: string, system = ""): Promise<string> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 1500,
+    system,
+    messages: [{ role: "user", content: prompt }],
+  });
+  const block = response.content[0];
+  return block.type === "text" ? block.text : "";
+}
+
+export const SPECIALISTS: Record<string, { system: string }> = {
+  capacity_planner: {
+    system: `You are a capacity planning specialist. Given team and task data:
+1. Compute current assignments per person (count + estimated hours)
+2. Identify who has bandwidth and who's overloaded
+3. Flag single-points-of-failure (work only one person can do)
+4. Recommend capacity-based reassignments
+Be numeric. Use the team's stated capacity_hours_per_week.`,
+  },
+  priority_analyst: {
+    system: `You are a priority analyst. Given the backlog:
+1. Rank tasks by urgency (deadline pressure) and importance (business impact)
+2. Identify the critical path — tasks that block others or the release
+3. Flag anything overdue or at risk
+4. Recommend the top 5-10 tasks that MUST make this sprint
+Be decisive. Don't list everything — rank and cut.`,
+  },
+  dependency_resolver: {
+    system: `You are a dependency resolver. Given the backlog:
+1. Identify explicit dependencies (task X blocks task Y)
+2. Surface implicit dependencies (same area, same person)
+3. Recommend an ordering that minimizes rework and waiting
+4. Flag any circular or ambiguous dependencies
+Be specific about which task depends on which.`,
+  },
+};
+```
+
+### Step 2: The orchestrator with parallel execution
+
+```typescript
+// project-5/main.ts
+import { db } from "../shared/store";
+import type { Task, TeamMember } from "../shared/types";
+import { llmCall, SPECIALISTS } from "./agents";
+
+function parseTasks(text: string): Array<{ specialist: string; brief: string }> {
+  const tasks: Array<{ specialist: string; brief: string }> = [];
+  const taskBlocks = text.match(/<task>[\s\S]*?<\/task>/g) ?? [];
+  for (const block of taskBlocks) {
+    const specialist = block.match(/<specialist>(.*?)<\/specialist>/)?.[1]?.trim();
+    const brief = block.match(/<brief>([\s\S]*?)<\/brief>/)?.[1]?.trim();
+    if (specialist && brief) tasks.push({ specialist, brief });
+  }
+  return tasks;
+}
+
+async function loadContext(): Promise<string> {
+  const tasksSnap = await db.collection<Task>("tasks").get();
+  const teamSnap = await db.collection<TeamMember>("team").get();
+
+  const tasks = tasksSnap.docs.map((d) => ({ id: d.id, ...d.data()! }));
+  const team = teamSnap.docs.map((d) => ({ id: d.id, ...d.data()! }));
+
+  return `Team:\n${JSON.stringify(team, null, 2)}\n\nBacklog:\n${JSON.stringify(tasks, null, 2)}`;
+}
+
+async function planSprint(request: string): Promise<string> {
+  const context = await loadContext();
+
+  // Phase 1: Orchestrator analyzes and writes specialist briefs
+  console.log("Phase 1: Orchestrator analyzing request...\n");
+
+  const orchestratorResponse = await llmCall(`
+You are a sprint planning orchestrator. Analyze the user's request and write specific
+briefs for the specialists you'll consult.
+
+User request: ${request}
+
+Context: ${context}
+
+Available specialists: capacity_planner, priority_analyst, dependency_resolver.
+
+<analysis>Your understanding of what the user needs for this sprint plan</analysis>
+<tasks>
+<task>
+<specialist>name</specialist>
+<brief>Specific instructions for this specialist. Reference specific tasks/people by name.</brief>
+</task>
+</tasks>
+
+Always include all three specialists unless the request is very narrow.`);
+
+  const analysisMatch = orchestratorResponse.match(/<analysis>([\s\S]*?)<\/analysis>/);
+  if (analysisMatch) console.log(`Analysis: ${analysisMatch[1].trim()}\n`);
+
+  const briefs = parseTasks(orchestratorResponse);
+  console.log(`Delegating to: ${briefs.map((b) => b.specialist).join(", ")}\n`);
+
+  // Phase 2: Specialists work in PARALLEL (Promise.all)
+  console.log("Phase 2: Specialists working in parallel...\n");
+
+  const reports = await Promise.all(
+    briefs.map(async (brief) => {
+      const spec = SPECIALISTS[brief.specialist];
+      if (!spec) return { specialist: brief.specialist, report: "Unknown specialist" };
+
+      const report = await llmCall(
+        `Context: ${context}\n\nYour brief: ${brief.brief}\n\nProvide your analysis.`,
+        spec.system,
+      );
+      console.log(`  [${brief.specialist}] Done (${report.length} chars)`);
+      return { specialist: brief.specialist, report };
+    }),
+  );
+
+  // Phase 3: Synthesize
+  console.log("\nPhase 3: Synthesizing final sprint plan...\n");
+
+  const reportsText = reports
+    .map((r) => `=== ${r.specialist.toUpperCase()} ===\n${r.report}`)
+    .join("\n\n");
+
+  return llmCall(`
+You are synthesizing specialist reports into a final sprint plan.
+
+Original request: ${request}
+
+${reportsText}
+
+Produce:
+1. A recommended sprint backlog (specific tasks + assignees)
+2. Ordering (what to start first based on dependencies)
+3. Capacity notes (anyone overloaded, any slack)
+4. Risks or open questions
+
+Be specific — use actual task titles and team member names from the reports.
+Format as a short, scannable plan the user can accept or push back on.`);
+}
+
+async function main() {
+  // Seed some data
+  await db.collection<TeamMember>("team").doc("alice").set({
+    name: "Alice",
+    role: "Backend Lead",
+    email: "alice@example.com",
+    capacity_hours_per_week: 35,
+  });
+  await db.collection<TeamMember>("team").doc("bob").set({
+    name: "Bob",
+    role: "Frontend Engineer",
+    email: "bob@example.com",
+    capacity_hours_per_week: 40,
+  });
+  await db.collection<TeamMember>("team").doc("carol").set({
+    name: "Carol",
+    role: "Designer",
+    email: "carol@example.com",
+    capacity_hours_per_week: 30,
+  });
+
+  const now = new Date().toISOString();
+  const seedTasks: Array<Partial<Task> & { title: string }> = [
+    {
+      title: "Implement OAuth callback handler",
+      priority: "critical",
+      due_date: "2026-04-24",
+      assignee: "alice",
+      estimated_hours: 12,
+      tags: ["auth", "backend"],
+      status: "todo",
+    },
+    {
+      title: "Login page redesign",
+      priority: "high",
+      due_date: "2026-04-30",
+      assignee: "bob",
+      estimated_hours: 8,
+      tags: ["auth", "frontend"],
+      status: "todo",
+    },
+    {
+      title: "OAuth UX flows (mockups)",
+      priority: "high",
+      due_date: "2026-04-22",
+      assignee: "carol",
+      estimated_hours: 10,
+      tags: ["auth", "design"],
+      status: "in_progress",
+    },
+    {
+      title: "Session middleware refactor",
+      priority: "high",
+      assignee: "alice",
+      estimated_hours: 16,
+      tags: ["auth", "backend"],
+      status: "todo",
+    },
+    {
+      title: "Accessibility audit of dashboard",
+      priority: "medium",
+      assignee: "bob",
+      estimated_hours: 12,
+      tags: ["a11y"],
+      status: "todo",
+    },
+    {
+      title: "Dark mode theme",
+      priority: "low",
+      estimated_hours: 14,
+      tags: ["frontend"],
+      status: "todo",
+    },
+  ];
+  for (const t of seedTasks) {
+    await db.collection<Task>("tasks").add({
+      ...t,
+      status: t.status ?? "todo",
+      priority: t.priority ?? "medium",
+      created_at: now,
+      updated_at: now,
+    } as Task);
+  }
+
+  const result = await planSprint(
+    "Plan a 2-week sprint starting next Monday, focus on finishing the auth work so we can ship.",
+  );
+
+  console.log("=".repeat(60));
+  console.log("FINAL SPRINT PLAN");
+  console.log("=".repeat(60));
+  console.log(result);
+}
+
+main();
+```
+
+### What to notice
+
+1. The orchestrator doesn't do the work — it analyzes the request and writes targeted briefs
+2. `Promise.all` runs three specialists in parallel (3x faster than sequential)
+3. The synthesis step integrates insights and resolves conflicts (e.g. capacity wants to move a task, priority says no — synthesis resolves)
+4. All three specialists read the same context (team + backlog as JSON), but each has a specific lens
+5. The context is loaded from Firestore — swap out the mock data for a real system and nothing else changes
+6. Briefs are specific: "Should Alice take both the OAuth handler AND the session middleware?" — the orchestrator writes questions, not generic prompts
+
+### Run this right now
+
+Run `project-5/main.ts`. It seeds a team (Alice, Bob, Carol) and six tasks, then asks "Plan a 2-week sprint focused on finishing the auth work." Watch the three log lines:
+
+```
+Phase 1: Orchestrator analyzing request...
+Phase 2: Specialists working in parallel...
+  [capacity_planner] Done (842 chars)
+  [priority_analyst] Done (756 chars)
+  [dependency_resolver] Done (891 chars)
+Phase 3: Synthesizing final sprint plan...
+```
+
+Three specialists return at roughly the same time (parallel, not sequential). The final plan names specific tasks, specific assignees, and explains the ordering.
+
+**New vs. Project 4:** Projects 1-4 were one-Claude-call-at-a-time. Even the router in Project 2 was a single call deciding which specialist to invoke. Now a single user request fans out to multiple Claude calls running concurrently, each with a different system prompt and focus, then gets synthesized. That's real delegation — not one agent picking a tool, but one agent coordinating several agents.
+
+### Stretch goals
+
+- Save the output as a `sprints/{id}` document with the proposed allocation
+- Combine with Project 4's memory: read sprint length and team conventions from memory
+- Add a 4th specialist: risk analyst (looks for anything that could derail the sprint)
+- Have the orchestrator ask a follow-up if the request is ambiguous before delegating
+
+---
+
+## Project 6: The Roadmap Generator (Extended Thinking + Evaluator)
+
+**Patterns:** `extended_thinking/extended_thinking.ipynb` + `patterns/agents/evaluator_optimizer.ipynb`
+**What you learn:** Extended thinking for complex reasoning, evaluator-optimizer loop, quality gates
+**Time:** 4-5 hours
+
+### The idea
+
+Building a good multi-week project plan requires careful reasoning: phases, milestones, dependencies, buffer time, testing coverage. Use extended thinking to give Claude space to reason, then pass the plan through an evaluator. If the evaluator finds issues, the generator revises. Loop until it passes.
+
+### Step 1: The generator with extended thinking
+
+```typescript
+// project-6/generator.ts
+import { client, MODEL } from "../shared/client";
+
+interface GenerationResult {
+  thinking: string;
+  plan: string;
+}
+
+export async function generateRoadmap(
+  brief: string,
+  feedback = "",
+): Promise<GenerationResult> {
+  let prompt = `Project brief:\n${brief}`;
+  if (feedback) {
+    prompt += `\n\nPrevious attempt feedback:\n${feedback}\n\nPlease address every point in your revised plan.`;
+  }
+
+  prompt += `
+
+Design a multi-week project plan. Output in this format:
+
+<plan>
+<overview>
+Summary of approach: why this phasing, what the critical path is, key risks.
+</overview>
+
+<phase number="1" name="Foundation" weeks="1-2">
+  <goal>What this phase accomplishes</goal>
+  <milestones>
+    <milestone week="2">Acceptance criteria for this milestone</milestone>
+  </milestones>
+  <tasks>
+    <task title="..." assignee="..." estimated_hours="..." depends_on="..."/>
+  </tasks>
+</phase>
+
+<phase number="2" name="..." weeks="3-4">
+  ...
+</phase>
+
+<critical_path>
+The sequence of tasks that determines total project duration.
+</critical_path>
+
+<risks>
+Specific risks with proposed mitigations.
+</risks>
+</plan>`;
+
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 8000,
+    thinking: {
+      type: "enabled",
+      budget_tokens: 4000,
+    },
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  let thinking = "";
+  let plan = "";
+  for (const block of response.content) {
+    if (block.type === "thinking") thinking = block.thinking;
+    else if (block.type === "text") plan = block.text;
+  }
+
+  return { thinking, plan };
+}
+```
+
+### Step 2: The evaluator
+
+```typescript
+// project-6/evaluator.ts
+import { client, MODEL } from "../shared/client";
+
+export interface EvalResult {
+  passed: boolean;
+  feedback: string;
+  criteria: Record<string, { score: "PASS" | "FAIL"; detail: string }>;
+}
+
+export async function evaluateRoadmap(plan: string, brief: string): Promise<EvalResult> {
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 1500,
+    temperature: 0,
+    messages: [
+      {
+        role: "user",
+        content: `You are a senior PM reviewing a project plan. Be rigorous.
+
+Brief: ${brief}
+
+Plan: ${plan}
+
+Evaluate each criterion:
+
+1. DEPENDENCY_VALIDITY: No task starts before its prerequisites; no circular deps
+2. TIME_REALISM: No person has >40h/week of work; estimates are plausible
+3. BUFFER: At least 15% slack overall for unknowns (extra time in a later phase counts)
+4. TESTING_COVERAGE: QA/testing time appears before every release milestone
+5. BALANCE: No single person owns too many critical-path tasks
+6. ACCEPTANCE_CRITERIA: Each milestone has concrete, testable acceptance criteria
+
+<evaluation>
+<criterion name="dependency_validity" score="PASS|FAIL">Explanation</criterion>
+<criterion name="time_realism" score="PASS|FAIL">Explanation</criterion>
+<criterion name="buffer" score="PASS|FAIL">Explanation</criterion>
+<criterion name="testing_coverage" score="PASS|FAIL">Explanation</criterion>
+<criterion name="balance" score="PASS|FAIL">Explanation</criterion>
+<criterion name="acceptance_criteria" score="PASS|FAIL">Explanation</criterion>
+<overall score="PASS|FAIL">Summary + specific improvement suggestions if FAIL</overall>
+</evaluation>`,
+      },
+    ],
+  });
+
+  const text = response.content[0].type === "text" ? response.content[0].text : "";
+  const overallMatch = text.match(/<overall score="(PASS|FAIL)">([\s\S]*?)<\/overall>/);
+  const passed = overallMatch?.[1] === "PASS";
+  const feedback = overallMatch?.[2]?.trim() ?? text;
+
+  const criteria: EvalResult["criteria"] = {};
+  const matches = [
+    ...text.matchAll(
+      /<criterion name="(\w+)" score="(PASS|FAIL)">([\s\S]*?)<\/criterion>/g,
+    ),
+  ];
+  for (const m of matches) {
+    criteria[m[1]] = { score: m[2] as "PASS" | "FAIL", detail: m[3].trim() };
+  }
+
+  return { passed, feedback, criteria };
+}
+```
+
+### Step 3: The optimization loop
+
+```typescript
+// project-6/main.ts
+import { db } from "../shared/store";
+import type { Project, Task } from "../shared/types";
+import { generateRoadmap } from "./generator";
+import { evaluateRoadmap } from "./evaluator";
+
+async function createRoadmap(brief: string, maxIterations = 3) {
+  console.log("=".repeat(50));
+  console.log("GENERATING ROADMAP");
+  console.log("=".repeat(50));
+
+  let feedback = "";
+  let plan = "";
+  let thinking = "";
+  let evaluation;
+
+  for (let attempt = 1; attempt <= maxIterations; attempt++) {
+    console.log(`\n--- Attempt ${attempt} ---`);
+
+    const result = await generateRoadmap(brief, feedback);
+    thinking = result.thinking;
+    plan = result.plan;
+    console.log(`Thinking: ${thinking.length} chars of reasoning`);
+    console.log(`Plan: ${plan.length} chars`);
+
+    evaluation = await evaluateRoadmap(plan, brief);
+    console.log("\nEvaluation:");
+    for (const [name, result] of Object.entries(evaluation.criteria)) {
+      console.log(`  ${name}: ${result.score} — ${result.detail.slice(0, 80)}...`);
+    }
+
+    if (evaluation.passed) {
+      console.log(`\nPlan PASSED on attempt ${attempt}!`);
+      break;
+    }
+
+    console.log(`\nPlan FAILED. Revising...`);
+    feedback = evaluation.feedback;
+  }
+
+  // Save as a project document
+  const projectRef = await db.collection<Project>("projects").add({
+    name: brief.split("\n")[0].slice(0, 50),
+    description: brief,
+    owner: "user",
+    start_date: new Date().toISOString().split("T")[0],
+    status: "planning",
+  });
+
+  // Save the plan as a note document on the project
+  await db.collection(`projects/${projectRef.id}/notes`).add({
+    content: plan,
+    author: "roadmap_generator",
+    created_at: new Date().toISOString(),
+  });
+
+  console.log(`\nSaved project: ${projectRef.id}`);
+  return { plan, thinking, evaluation, project_id: projectRef.id };
+}
+
+async function main() {
+  const brief = `
+Build a mobile app MVP in 8 weeks.
+Team: 3 engineers (1 backend, 1 iOS, 1 Android), 1 designer, 1 QA.
+Scope:
+- User auth (email/password + Google SSO)
+- Profile CRUD
+- One flagship feature: real-time group chat
+Constraints:
+- Launch target: 2026-06-15
+- Engineers available 35h/week, designer 30h/week, QA 40h/week
+- Must ship to App Store and Play Store simultaneously
+  `.trim();
+
+  const { plan, thinking } = await createRoadmap(brief);
+
+  console.log("\n" + "=".repeat(50));
+  console.log("FINAL ROADMAP");
+  console.log("=".repeat(50));
+  console.log(plan);
+
+  console.log("\n" + "=".repeat(50));
+  console.log("CLAUDE'S REASONING (preview)");
+  console.log("=".repeat(50));
+  console.log(thinking.slice(0, 2000) + (thinking.length > 2000 ? "..." : ""));
+}
+
+main();
+```
+
+### What to notice
+
+1. Extended thinking lets you see Claude's reasoning — phasing decisions, dependency tradeoffs, risk analysis
+2. The evaluator catches real issues: weeks with >40h per person, missing QA time before release, single-point-of-failure tasks
+3. The feedback loop genuinely improves plans — attempt 2 usually addresses the specific criticisms from attempt 1
+4. `temperature` must default to 1.0 when extended thinking is enabled (API requirement)
+5. The evaluator uses the same model but with `temperature: 0` for deterministic grading
+6. The plan ends up saved as a `projects/{id}` document + a notes subcollection — real Firestore pattern
+
+### Run this right now
+
+Run `project-6/main.ts`. It takes an 8-week mobile MVP brief and generates a roadmap. Watch the log:
+
+```
+--- Attempt 1 ---
+Thinking: 3847 chars of reasoning
+Plan: 4102 chars
+Evaluation:
+  dependency_validity: PASS — ...
+  time_realism: FAIL — Week 5 gives Alice 48h of work
+  buffer: FAIL — no slack in weeks 6-7
+  ...
+Plan FAILED. Revising...
+
+--- Attempt 2 ---
+...
+Plan PASSED on attempt 2!
+```
+
+The first attempt often fails — the evaluator catches something real. The second attempt addresses it. Scroll the "CLAUDE'S REASONING" dump at the bottom and you can see the actual step-by-step thinking: which phase comes first, why, what the critical path is.
+
+**New vs. Project 5:** Project 5 coordinated three specialists in parallel for a single-shot plan. Now a generator and an evaluator run in a loop — the plan iterates against concrete criteria (time realism, buffer, testing coverage) until it passes. Extended thinking gives the generator space to reason; the evaluator gives it feedback. You watch a plan genuinely improve across attempts.
+
+### Stretch goals
+
+- Break the `<plan>` XML into actual tasks and batch-insert them into the `tasks/` collection with `project_id` set
+- Add a user approval step: show the evaluation, let the user accept/revise before regenerating
+- Add a "replan" tool: if reality diverges from the plan, regenerate just the remaining phases
+- Generate two alternative plans (aggressive vs. conservative) and let the user pick
+
+---
+
+## Project 7: The Standup Companion (Context Compaction)
+
+**Pattern:** `misc/session_memory_compaction.ipynb` + `tool_use/automatic-context-compaction.ipynb`
+**What you learn:** Managing long conversations, background summarization, session continuity
+**Time:** 4-5 hours
+
+### The idea
+
+A PM conversation isn't a single Q&A — it's a rolling dialogue across standup, mid-day check-ins, blockers, decisions. Build a chat that handles arbitrarily long conversations without hitting context limits. As conversation grows, old messages are summarized by Haiku in the background. The user never notices — it feels continuous. Summaries saved as Firestore session documents so a "resume yesterday's standup" workflow is possible.
+
+### Step 1: Token estimation
+
+```typescript
+// project-7/tokens.ts
+import Anthropic from "@anthropic-ai/sdk";
+
+export function estimateTokens(content: Anthropic.MessageParam["content"]): number {
+  if (typeof content === "string") return Math.ceil(content.length / 4);
+  if (Array.isArray(content)) {
+    return content.reduce((sum, block) => {
+      if ("text" in block) return sum + Math.ceil(block.text.length / 4);
+      return sum + 50;
+    }, 0);
+  }
+  return Math.ceil(JSON.stringify(content).length / 4);
+}
+
+export function countMessageTokens(messages: Anthropic.MessageParam[]): number {
+  return messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+}
+```
+
+### Step 2: The compacting session
+
+```typescript
+// project-7/session.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { client, MODEL } from "../shared/client";
+import { db } from "../shared/store";
+import { estimateTokens, countMessageTokens } from "./tokens";
+
+interface SessionStats {
+  messages: number;
+  tokens: number;
+  compactions: number;
+  hasSummary: boolean;
+}
+
+export class CompactingChat {
+  private messages: Anthropic.MessageParam[] = [];
+  private sessionSummary: string | null = null;
+  private totalTokens = 0;
+  private compactionCount = 0;
+  private summaryPromise: Promise<string> | null = null;
+  private sessionId: string;
+
+  constructor(
+    private systemPrompt: string,
+    private compactAt = 8000,
+    private summaryTrigger = 4000,
+  ) {
+    this.sessionId = `session-${Date.now()}`;
+  }
+
+  private async buildSummary(snapshot: Anthropic.MessageParam[]): Promise<string> {
+    const summaryPrompt: Anthropic.MessageParam = {
+      role: "user",
+      content: `Create a concise standup/PM conversation summary preserving:
+1. Open blockers and who they affect
+2. Decisions made in this session
+3. Action items (who owns what)
+4. Team sentiment/concerns raised
+5. Current state: where we left off, what's pending
+6. Tasks or projects referenced (by title/ID)
+
+This summary will replace the full conversation — don't lose critical details.
+Write as a structured briefing, not bullet points.`,
+    };
+
+    const response = await client.messages.create({
+      model: "claude-haiku-4-5",
+      max_tokens: 1000,
+      system: "You are summarizing a PM conversation for session continuity.",
+      messages: [...snapshot, summaryPrompt],
+    });
+
+    const block = response.content[0];
+    return block.type === "text" ? block.text : "";
+  }
+
+  private triggerBackgroundSummary(): void {
+    if (this.summaryPromise) return;
+    const snapshot = [...this.messages];
+    this.summaryPromise = this.buildSummary(snapshot).then((summary) => {
+      this.sessionSummary = summary;
+      return summary;
+    });
+  }
+
+  private async compact(): Promise<void> {
+    if (this.summaryPromise) {
+      console.log("  [Waiting for background summary...]");
+      await this.summaryPromise;
+    }
+    if (!this.sessionSummary) {
+      console.log("  [Building summary on the fly...]");
+      this.sessionSummary = await this.buildSummary(this.messages);
+    }
+
+    const recent =
+      this.messages.length > 4 ? this.messages.slice(-4) : this.messages.slice(-2);
+    const oldCount = this.messages.length;
+
+    this.messages = [
+      {
+        role: "user",
+        content: `[Session continued. Previous context: ${this.sessionSummary}]`,
+      },
+      {
+        role: "assistant",
+        content:
+          "I have the context from our earlier conversation. Let me continue from where we left off.",
+      },
+      ...recent,
+    ];
+
+    this.compactionCount++;
+    this.totalTokens = countMessageTokens(this.messages);
+    this.summaryPromise = null;
+
+    await db.collection("sessions").doc(this.sessionId).set({
+      summary: this.sessionSummary,
+      compactions: this.compactionCount,
+      updated_at: new Date().toISOString(),
+    });
+
+    console.log(
+      `  [Compacted: ${oldCount} msgs -> ${this.messages.length} msgs, ~${this.totalTokens} tokens]`,
+    );
+  }
+
+  async chat(userMessage: string): Promise<string> {
+    const estimated = this.totalTokens + estimateTokens(userMessage);
+    if (estimated >= this.compactAt) {
+      console.log("  [Context limit approaching, compacting...]");
+      await this.compact();
+    }
+
+    this.messages.push({ role: "user", content: userMessage });
+
+    const response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 1024,
+      system: this.systemPrompt,
+      messages: this.messages,
+    });
+
+    const block = response.content[0];
+    const assistantText = block.type === "text" ? block.text : "";
+    this.messages.push({ role: "assistant", content: assistantText });
+
+    this.totalTokens = response.usage.input_tokens + response.usage.output_tokens;
+
+    if (this.totalTokens >= this.summaryTrigger && !this.sessionSummary) {
+      console.log("  [Triggering background summary...]");
+      this.triggerBackgroundSummary();
+    }
+
+    return assistantText;
+  }
+
+  stats(): SessionStats {
+    return {
+      messages: this.messages.length,
+      tokens: this.totalTokens,
+      compactions: this.compactionCount,
+      hasSummary: this.sessionSummary !== null,
+    };
+  }
+}
+```
+
+### Step 3: Test with a long standup conversation
+
+```typescript
+// project-7/main.ts
+import { CompactingChat } from "./session";
+
+async function main() {
+  const pm = new CompactingChat(
+    `You are a PM assistant running a rolling standup conversation. The user is the PM of a team
+building Project Phoenix (mobile app MVP). Remember details shared in this session and
+reference them naturally. Be concise, direct, and supportive.`,
+    6000,
+    3000,
+  );
+
+  const conversation = [
+    "Morning. Starting standup. Team of 3: Alice (backend), Bob (iOS), Carol (design/QA).",
+    "Alice says the OAuth callback is 80% done, should wrap today. No blockers.",
+    "Bob — iOS login screen is behind. He says SwiftUI is fighting him on the custom keyboard.",
+    "Carol finished the onboarding mockups yesterday. Today she's pairing with Bob on the login UX.",
+    "Big concern: the App Store submission deadline is 2026-05-30, we're 3 weeks out and iOS is behind.",
+    "Can you draft a Slack update summarizing standup?",
+    "Bob just messaged — he's found a workaround for the keyboard issue. Should be back on track.",
+    "Carol raised an accessibility concern: our color palette fails WCAG AA. Need to revisit design.",
+    "I'm worried about scope — Carol now has accessibility work plus her existing tasks. Thoughts?",
+    "Let's say we cut dark mode from MVP. Does that give Carol enough breathing room?",
+    "Alice is blocked on something — her OAuth work needs the auth redirect URLs from DevOps.",
+    "I'll ping Dan in DevOps. What should be the fallback if he's unavailable today?",
+    "Great suggestion. Let's go with that.",
+    "End-of-day check: Alice unblocked, Bob on track, Carol pivoting to accessibility. Dark mode cut.",
+    "Can you give me the final daily summary?",
+    "Tomorrow's plan: morning standup, then I want to review the sprint burndown. Add those.",
+    "Also, schedule a design review with Carol for Thursday.",
+    "What's my plan for tomorrow?",
+  ];
+
+  for (const msg of conversation) {
+    console.log(`\nYou: ${msg}`);
+    const reply = await pm.chat(msg);
+    const preview = reply.length > 300 ? reply.slice(0, 300) + "..." : reply;
+    console.log(`Bot: ${preview}`);
+    console.log(`  Stats: ${JSON.stringify(pm.stats())}`);
+  }
+}
+
+main();
+```
+
+### What to notice
+
+1. The background summary is built asynchronously (Promise) while the conversation continues — no blocking
+2. When compaction triggers, the last 4 messages are preserved — the PM doesn't lose the current thread
+3. After compaction, the bot still remembers team names, blockers, decisions — because they're in the summary
+4. Haiku for summaries is ~10x cheaper than Sonnet — right tool for the job
+5. Session summaries get saved to `data/sessions/` — a "resume" workflow could load an old one and continue
+6. The prompt for the summary is PM-specific: "blockers, decisions, action items, team sentiment" — better than generic
+
+### Run this right now
+
+Run `project-7/main.ts`. It walks through an 18-turn rolling standup. Watch the `Stats:` line after each exchange — token count grows, and around turn 6-8 you'll see:
+
+```
+  [Triggering background summary...]
+```
+
+The summary is building in the background while the conversation continues. A few turns later:
+
+```
+  [Context limit approaching, compacting...]
+  [Compacted: 16 msgs -> 6 msgs, ~1800 tokens]
+```
+
+The message count drops sharply, but when you ask at turn 15 "what's my plan for tomorrow?", the bot still references Alice's OAuth work, Bob's keyboard fix, Carol's accessibility pivot — all from the compacted summary.
+
+Open `data/sessions/` — each compaction wrote a summary document you could reload to resume the conversation on another day.
+
+**New vs. Project 6:** Project 6 ran a bounded generator-evaluator loop (3 attempts max). Project 7 is unbounded — the conversation can keep going past any token limit. That changes what the assistant can do: a single rolling conversation across a whole day of standups, decisions, and blockers, without hitting a wall.
+
+### Stretch goals
+
+- Add a "resume session" mode: load a past session summary from Firestore and keep going
+- Combine with Project 4's memory: extract durable facts (new team member joined) into permanent memory, keep transient stuff (today's blocker) in session summary
+- Add prompt caching: cache the system prompt + summary to cut costs on every turn
+- Track "what got lost" — compare summary to full history for your test set, measure information preservation
+
+---
+
+## Project 8: The Async PM Assistant (Fire-and-Forget Sub-agents)
+
+**Pattern:** Your PM assistant's core architecture
+**What you learn:** Agent responds instantly, schedules background work, user sees results on next turn
+**Time:** 5-6 hours
+
+### The idea
+
+In Projects 1-7, every API call blocks — the user waits while Claude thinks, calls tools, and processes. That's fine for learning, but your real app works differently:
+
+1. User says "Log that we moved auth to next sprint and marked the API rework as done"
+2. Agent **immediately** responds: "On it — applying those updates now"
+3. **In the background**, a worker parses the statement, updates each task doc, recomputes sprint metrics
+4. On the **next message**, the agent reads the completed results from Firestore and references them
+
+The main agent never waits for workers. Workers are fire-and-forget — they write results to documents, and the main agent picks them up whenever.
+
+This is the architecture pattern that ties everything together — it IS the real PM assistant.
+
+### Step 1: The task queue (Firestore-backed)
+
+```typescript
+// project-8/task-queue.ts
+import { db } from "../shared/store";
+
+export interface QueuedTask {
+  id?: string;
+  type: "extract_tasks" | "sprint_reorg" | "progress_report";
+  status: "pending" | "running" | "done" | "failed" | "consumed";
+  input: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: string;
+  user_id: string;
+  created_at: string;
+  completed_at?: string;
+}
+
+const queue = db.collection<QueuedTask>("task_queue");
+
+export async function enqueue(
+  userId: string,
+  type: QueuedTask["type"],
+  input: Record<string, unknown>,
+): Promise<string> {
+  const ref = await queue.add({
+    type,
+    status: "pending",
+    input,
+    user_id: userId,
+    created_at: new Date().toISOString(),
+  });
+  return ref.id;
+}
+
+export async function claim(taskId: string): Promise<QueuedTask | null> {
+  const snap = await queue.doc(taskId).get();
+  if (!snap.exists || snap.data()!.status !== "pending") return null;
+  await queue.doc(taskId).update({ status: "running" });
+  return { id: snap.id, ...snap.data()! };
+}
+
+export async function complete(
+  taskId: string,
+  result: Record<string, unknown>,
+): Promise<void> {
+  await queue.doc(taskId).update({
+    status: "done",
+    result,
+    completed_at: new Date().toISOString(),
+  });
+}
+
+export async function fail(taskId: string, error: string): Promise<void> {
+  await queue.doc(taskId).update({
+    status: "failed",
+    error,
+    completed_at: new Date().toISOString(),
+  });
+}
+
+export async function getCompleted(userId: string): Promise<QueuedTask[]> {
+  const all = await queue.get();
+  return all.docs
+    .map((d) => ({ id: d.id, ...d.data()! }))
+    .filter((t) => t.user_id === userId && t.status === "done" && t.result);
+}
+
+export async function markConsumed(taskId: string): Promise<void> {
+  await queue.doc(taskId).update({ status: "consumed" });
+}
+```
+
+### Step 2: The workers
+
+Each worker claims a queued task, does the work, writes to the `tasks/`/`projects/` collections, and marks the queue doc `done`. Workers run independently of the main conversation.
+
+```typescript
+// project-8/workers.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { client } from "../shared/client";
+import { db } from "../shared/store";
+import type { Task } from "../shared/types";
+import { claim, complete, fail, QueuedTask } from "./task-queue";
+
+// --- Worker: Extract tasks from natural language ---
+
+const extractTool: Anthropic.Tool = {
+  name: "parse_pm_instructions",
+  description: "Parse PM instructions into structured task operations.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      operations: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["create", "update", "delete", "add_note"],
+            },
+            task_title: { type: "string", description: "Title to match or create" },
+            fields: {
+              type: "object",
+              description:
+                "Fields to set (for create) or update. Status, priority, due_date, assignee, etc.",
+            },
+            note_content: {
+              type: "string",
+              description: "For add_note: the note content",
+            },
+          },
+          required: ["action", "task_title"],
+        },
+      },
+    },
+    required: ["operations"],
+  },
+};
+
+async function runExtractTasks(task: QueuedTask): Promise<void> {
+  const text = task.input.text as string;
+
+  // Haiku parses the natural language into structured operations
+  const response = await client.messages.create({
+    model: "claude-haiku-4-5",
+    max_tokens: 2048,
+    tools: [extractTool],
+    tool_choice: { type: "tool", name: "parse_pm_instructions" },
+    messages: [
+      {
+        role: "user",
+        content:
+          "You are a PM instruction parser. Convert this natural-language instruction into " +
+          "structured task operations. Match task_title by partial/fuzzy match when updating. " +
+          `Today is ${new Date().toISOString().split("T")[0]}.\n\n` +
+          `Instruction: "${text}"`,
+      },
+    ],
+  });
+
+  const toolBlock = response.content.find(
+    (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
+  );
+  if (!toolBlock) throw new Error("Parser produced no output");
+
+  const { operations } = toolBlock.input as {
+    operations: Array<{
+      action: string;
+      task_title: string;
+      fields?: Record<string, unknown>;
+      note_content?: string;
+    }>;
+  };
+
+  const tasks = db.collection<Task>("tasks");
+  const now = new Date().toISOString();
+  const applied: string[] = [];
+
+  for (const op of operations) {
+    if (op.action === "create") {
+      const ref = await tasks.add({
+        title: op.task_title,
+        status: "todo",
+        priority: "medium",
+        created_at: now,
+        updated_at: now,
+        ...(op.fields ?? {}),
+      } as Task);
+      applied.push(`created "${op.task_title}" → ${ref.id}`);
+      continue;
+    }
+
+    // For update/delete/note, find the task by title
+    const all = await tasks.get();
+    const match = all.docs.find((d) =>
+      d.data()!.title.toLowerCase().includes(op.task_title.toLowerCase()),
+    );
+    if (!match) {
+      applied.push(`SKIP: "${op.task_title}" not found`);
+      continue;
+    }
+
+    if (op.action === "update") {
+      await tasks.doc(match.id).update({
+        ...(op.fields ?? {}),
+        updated_at: now,
+      } as Partial<Task>);
+      applied.push(`updated "${match.data()!.title}" (${JSON.stringify(op.fields)})`);
+    } else if (op.action === "delete") {
+      await tasks.doc(match.id).delete();
+      applied.push(`deleted "${match.data()!.title}"`);
+    } else if (op.action === "add_note" && op.note_content) {
+      await db.collection(`tasks/${match.id}/notes`).add({
+        content: op.note_content,
+        author: "agent",
+        created_at: now,
+      });
+      applied.push(`noted on "${match.data()!.title}": ${op.note_content.slice(0, 40)}...`);
+    }
+  }
+
+  await complete(task.id!, {
+    operations_applied: applied.length,
+    summary: applied,
+  });
+}
+
+// --- Worker: Progress report ---
+
+async function runProgressReport(task: QueuedTask): Promise<void> {
+  const all = await db.collection<Task>("tasks").get();
+  const tasksList = all.docs.map((d) => d.data()!);
+
+  const counts = {
+    todo: tasksList.filter((t) => t.status === "todo").length,
+    in_progress: tasksList.filter((t) => t.status === "in_progress").length,
+    review: tasksList.filter((t) => t.status === "review").length,
+    blocked: tasksList.filter((t) => t.status === "blocked").length,
+    done: tasksList.filter((t) => t.status === "done").length,
+  };
+
+  const today = new Date().toISOString().split("T")[0];
+  const overdue = tasksList.filter(
+    (t) => t.due_date && t.due_date < today && t.status !== "done",
+  );
+  const dueSoon = tasksList.filter(
+    (t) => t.due_date && t.due_date >= today && t.due_date <= addDays(today, 7),
+  );
+
+  await complete(task.id!, {
+    counts,
+    overdue_count: overdue.length,
+    overdue_titles: overdue.map((t) => t.title),
+    due_soon_count: dueSoon.length,
+    due_soon_titles: dueSoon.map((t) => t.title),
+    generated_at: new Date().toISOString(),
+  });
+}
+
+function addDays(isoDate: string, days: number): string {
+  const d = new Date(isoDate);
+  d.setDate(d.getDate() + days);
+  return d.toISOString().split("T")[0];
+}
+
+// --- Worker dispatcher ---
+
+export async function processTask(taskId: string): Promise<void> {
+  const task = await claim(taskId);
+  if (!task) return;
+
+  try {
+    switch (task.type) {
+      case "extract_tasks":
+        await runExtractTasks(task);
+        break;
+      case "progress_report":
+        await runProgressReport(task);
+        break;
+      default:
+        throw new Error(`Unknown task type: ${task.type}`);
+    }
+    console.log(`  [Worker] Task ${taskId} (${task.type}) completed`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await fail(taskId, message);
+    console.log(`  [Worker] Task ${taskId} failed: ${message}`);
+  }
+}
+```
+
+### Step 3: The main agent with fire-and-forget tools
+
+```typescript
+// project-8/agent.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { client, MODEL } from "../shared/client";
+import { db } from "../shared/store";
+import type { Task } from "../shared/types";
+import { enqueue, getCompleted, markConsumed } from "./task-queue";
+import { processTask } from "./workers";
+
+const SYSTEM = `You are a project management assistant. You respond to the user FAST and never
+make them wait. You have two categories of tools:
+
+FAST READS (synchronous, use freely):
+- read_task_summary: read status counts and upcoming due dates
+- read_task_list: list tasks by status or assignee
+- read_team_roster: list team members
+
+BACKGROUND SCHEDULES (fire-and-forget — return instantly):
+- schedule_task_extraction: hand off natural-language instructions to a worker that will
+  parse and apply them. Use this for "log that we moved X to next sprint", "mark Y done",
+  bulk updates, or anything that's going to take parsing + multiple writes.
+- schedule_progress_report: queue a weekly/daily report generation.
+
+Behavior rules:
+- When the user describes work to log/update, call schedule_task_extraction IMMEDIATELY and
+  respond with something like "On it — applying those updates now."
+- When you see a [BACKGROUND RESULTS] prefix in a user message, the worker has finished.
+  Reference the specific changes naturally: "Updated the OAuth task to next sprint and
+  closed the API rework — nice work!"
+- For quick questions ("what's blocked?", "what's due today?"), use read_* tools directly.
+- Be warm, specific, concise. Never make the user wait for a tool loop when background is appropriate.`;
+
+const agentTools: Anthropic.Tool[] = [
+  {
+    name: "schedule_task_extraction",
+    description:
+      "Fire-and-forget. Queue a natural-language PM instruction for a background worker " +
+      "to parse and apply to the database. Returns immediately with a task ID.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        text: { type: "string", description: "The user's natural-language instruction" },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "schedule_progress_report",
+    description: "Fire-and-forget. Queue a progress report generation.",
+    input_schema: {
+      type: "object" as const,
+      properties: {},
+    },
+  },
+  {
+    name: "read_task_summary",
+    description: "Read status counts and upcoming/overdue items. Fast.",
+    input_schema: {
+      type: "object" as const,
+      properties: {},
+    },
+  },
+  {
+    name: "read_task_list",
+    description: "List tasks, optionally filtered. Fast.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        status: {
+          type: "string",
+          enum: ["todo", "in_progress", "review", "blocked", "done"],
+        },
+        assignee: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "read_team_roster",
+    description: "Read the team roster. Fast.",
+    input_schema: {
+      type: "object" as const,
+      properties: {},
+    },
+  },
+];
+
+async function dispatchAgentTool(
+  name: string,
+  input: Record<string, unknown>,
+  userId: string,
+): Promise<string> {
+  switch (name) {
+    case "schedule_task_extraction": {
+      const id = await enqueue(userId, "extract_tasks", { text: input.text });
+      // FIRE AND FORGET — start processing but don't await
+      processTask(id).catch(() => {});
+      return JSON.stringify({ queued: true, task_id: id });
+    }
+    case "schedule_progress_report": {
+      const id = await enqueue(userId, "progress_report", {});
+      processTask(id).catch(() => {});
+      return JSON.stringify({ queued: true, task_id: id });
+    }
+    case "read_task_summary": {
+      const all = await db.collection<Task>("tasks").get();
+      const tasks = all.docs.map((d) => d.data()!);
+      const today = new Date().toISOString().split("T")[0];
+      return JSON.stringify({
+        total: tasks.length,
+        by_status: {
+          todo: tasks.filter((t) => t.status === "todo").length,
+          in_progress: tasks.filter((t) => t.status === "in_progress").length,
+          review: tasks.filter((t) => t.status === "review").length,
+          blocked: tasks.filter((t) => t.status === "blocked").length,
+          done: tasks.filter((t) => t.status === "done").length,
+        },
+        overdue: tasks
+          .filter((t) => t.due_date && t.due_date < today && t.status !== "done")
+          .map((t) => t.title),
+      });
+    }
+    case "read_task_list": {
+      const all = await db.collection<Task>("tasks").get();
+      let tasks = all.docs.map((d) => ({ id: d.id, ...d.data()! }));
+      if (input.status) tasks = tasks.filter((t) => t.status === input.status);
+      if (input.assignee) tasks = tasks.filter((t) => t.assignee === input.assignee);
+      return JSON.stringify(tasks);
+    }
+    case "read_team_roster": {
+      const all = await db.collection("team").get();
+      return JSON.stringify(all.docs.map((d) => ({ id: d.id, ...d.data() })));
+    }
+    default:
+      return JSON.stringify({ error: "Unknown tool" });
+  }
+}
+
+export async function chat(
+  userMessage: string,
+  history: Anthropic.MessageParam[],
+  userId: string,
+): Promise<string> {
+  // Before each turn: check for completed background tasks since last message
+  const completed = await getCompleted(userId);
+  let prefix = "";
+  if (completed.length > 0) {
+    prefix =
+      "[BACKGROUND RESULTS since last message]\n" +
+      completed
+        .map((t) => `- ${t.type}: ${JSON.stringify(t.result)}`)
+        .join("\n") +
+      "\n[END BACKGROUND RESULTS]\n\n";
+
+    for (const t of completed) await markConsumed(t.id!);
+  }
+
+  const enrichedMessage = prefix ? `${prefix}User message: ${userMessage}` : userMessage;
+  history.push({ role: "user", content: enrichedMessage });
+
+  let response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 1024,
+    system: SYSTEM,
+    tools: agentTools,
+    messages: history,
+  });
+
+  while (response.stop_reason === "tool_use") {
+    const toolUse = response.content.find(
+      (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
+    )!;
+
+    const isSchedule = toolUse.name.startsWith("schedule_");
+    console.log(`  [${isSchedule ? "Queued" : "Reading"}: ${toolUse.name}]`);
+
+    const result = await dispatchAgentTool(
+      toolUse.name,
+      toolUse.input as Record<string, unknown>,
+      userId,
+    );
+
+    history.push({ role: "assistant", content: response.content });
+    history.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: toolUse.id, content: result }],
+    });
+
+    response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 1024,
+      system: SYSTEM,
+      tools: agentTools,
+      messages: history,
+    });
+  }
+
+  const text = response.content.find(
+    (b): b is Anthropic.TextBlock => b.type === "text",
+  );
+  history.push({ role: "assistant", content: response.content });
+  return text?.text ?? "";
+}
+```
+
+### Step 4: See the async flow end-to-end
+
+```typescript
+// project-8/main.ts
+import Anthropic from "@anthropic-ai/sdk";
+import { db } from "../shared/store";
+import { chat } from "./agent";
+
+async function main() {
+  const userId = "user-1";
+
+  // Seed team and a few tasks
+  await db.collection("team").doc("alice").set({
+    name: "Alice",
+    role: "Backend Lead",
+    email: "alice@example.com",
+  });
+  await db.collection("team").doc("bob").set({
+    name: "Bob",
+    role: "Frontend",
+    email: "bob@example.com",
+  });
+
+  const now = new Date().toISOString();
+  await db.collection("tasks").add({
+    title: "OAuth callback handler",
+    status: "in_progress",
+    priority: "critical",
+    assignee: "alice",
+    due_date: "2026-04-24",
+    created_at: now,
+    updated_at: now,
+  });
+  await db.collection("tasks").add({
+    title: "API rework for session middleware",
+    status: "in_progress",
+    priority: "high",
+    assignee: "alice",
+    due_date: "2026-04-22",
+    created_at: now,
+    updated_at: now,
+  });
+  await db.collection("tasks").add({
+    title: "Login page redesign",
+    status: "todo",
+    priority: "medium",
+    assignee: "bob",
+    created_at: now,
+    updated_at: now,
+  });
+
+  const history: Anthropic.MessageParam[] = [];
+
+  // --- Turn 1: bulk update via natural language ---
+  console.log("\n--- Turn 1 ---");
+  console.log(
+    "You: Log that we moved the OAuth callback to next sprint and marked the API rework as done",
+  );
+  let reply = await chat(
+    "Log that we moved the OAuth callback to next sprint and marked the API rework as done",
+    history,
+    userId,
+  );
+  console.log(`Bot: ${reply}`);
+  // Agent responded INSTANTLY — "On it" — worker is parsing in background
+
+  await new Promise((r) => setTimeout(r, 4000));
+
+  // --- Turn 2: ask for status — agent sees completed background results ---
+  console.log("\n--- Turn 2 ---");
+  console.log("You: What's the current state?");
+  reply = await chat("What's the current state?", history, userId);
+  console.log(`Bot: ${reply}`);
+
+  // --- Turn 3: quick read — no background work needed ---
+  console.log("\n--- Turn 3 ---");
+  console.log("You: What's Alice working on right now?");
+  reply = await chat("What's Alice working on right now?", history, userId);
+  console.log(`Bot: ${reply}`);
+
+  // --- Turn 4: queue a progress report ---
+  console.log("\n--- Turn 4 ---");
+  console.log("You: Give me a progress summary I can send to Slack");
+  reply = await chat("Give me a progress summary I can send to Slack", history, userId);
+  console.log(`Bot: ${reply}`);
+
+  await new Promise((r) => setTimeout(r, 3000));
+
+  console.log("\n--- Turn 5 ---");
+  console.log("You: Did that report finish?");
+  reply = await chat("Did that report finish?", history, userId);
+  console.log(`Bot: ${reply}`);
+
+  // Show final state
+  console.log("\n--- Final database state ---");
+  const tasks = await db.collection("tasks").get();
+  tasks.docs.forEach((d) => {
+    const t = d.data() as Record<string, unknown>;
+    console.log(`  ${d.id}: "${t.title}" [${t.status}] — ${t.assignee}`);
+  });
+}
+
+main();
+```
+
+### The flow visualized
+
+```
+Turn 1:
+  User: "Moved OAuth to next sprint, marked API rework as done"
+  Agent: calls schedule_task_extraction → returns { queued: true } INSTANTLY
+  Agent: "On it — applying those updates now!"   ← user sees this immediately
+  Background: [Haiku parses → updates both task docs → marks queue 'done']
+
+Turn 2:
+  Agent: checks getCompleted() → finds worker result
+  Agent: injects [BACKGROUND RESULTS] into the turn
+  User: "What's the current state?"
+  Agent: calls read_task_summary → gets current DB state
+  Agent: "Just closed out API rework and pushed OAuth to next sprint.
+          Alice has only Login page left in this sprint. Nice clean-up."
+```
+
+### What to notice
+
+1. `schedule_*` tools return `{ queued: true }` instantly — no waiting for Claude to parse, no multiple round-trips
+2. `processTask(id).catch(() => {})` is the fire-and-forget idiom — `.catch` prevents unhandled-rejection warnings without awaiting
+3. On the NEXT turn, `getCompleted()` surfaces anything that finished while the user was typing or reading
+4. The `[BACKGROUND RESULTS]` prefix is how the agent learns about its own past work — clean separation
+5. Haiku does the parsing (cheap + fast), Sonnet handles the conversation (better quality) — right tool for each job
+6. All state lives in Firestore — the agent is stateless, the database is the source of truth
+7. `read_*` tools are synchronous because they're just document fetches — fast enough to block on
+
+### The key architecture insight
+
+The main agent has two types of tools:
+- **`schedule_*` tools** — fire-and-forget. Return instantly. Worker writes results to Firestore.
+- **`read_*` tools** — synchronous Firestore reads. Fast because it's just a document fetch.
+
+The agent NEVER waits for Claude to process bulk operations. It queues the work and moves on. This is what makes it feel instant to the user.
+
+### Run this right now
+
+Run `project-8/main.ts`. Watch the timing on turn 1:
+
+```
+--- Turn 1 ---
+You: Log that we moved the OAuth callback to next sprint and marked the API rework as done
+  [Queued: schedule_task_extraction]
+Bot: On it — applying those updates now.
+```
+
+The `Bot:` reply appears in well under a second. No parsing, no database writes, no waiting. The prompt returns. Then `setTimeout(4000)` runs — that's simulating the user typing their next message while the background worker actually does the parsing.
+
+Turn 2 asks "What's the current state?" — and the response references the specific completed changes ("closed out API rework, pushed OAuth to next sprint") because `getCompleted()` surfaced the worker's result as a `[BACKGROUND RESULTS]` prefix.
+
+**New vs. Project 7:** Projects 1-7 all made you wait. Every tool call, every classification, every specialist query ran while the user sat idle. Now the agent responds **instantly** to bulk/complex requests, parses and writes in the background, and references completed work on the next turn. That's the difference between "chatty tool" and "assistant that feels like it's working alongside you."
+
+What's still missing to match the top-of-document conversation: **memory across sessions** (Project 4's `memory.ts`) and **compaction for long conversations** (Project 7's `CompactingChat`). Drop those two modules into `project-8/agent.ts` and you have the full composed app.
+
+### Stretch goals
+
+- Add a `schedule_roadmap_generation` worker that uses Project 6's extended thinking in the background
+- Add a notification layer: when a worker finishes, push a message to the user ("Reorganized 8 tasks — review?")
+- Handle task failures gracefully: if extraction fails, queue a clarification question
+- Priority queue: critical schedule items jump ahead of background reports
+- Retry with exponential backoff on failure
+
+---
+
+## What's Next
+
+After these 8 projects, you have hands-on experience with every pattern:
+
+| Project | Pattern | Maps to PM App |
+|---|---|---|
+| 1. Task Manager | Tool-call loop + CRUD | Every sub-agent's tool execution |
+| 2. Request Router | Classification + routing | Main agent intent detection |
+| 3. Whiteboard Scanner | Vision + structured extraction | Meeting artifact → tasks |
+| 4. PM Memory Bot | Cross-session persistence | Team & convention learning |
+| 5. Sprint Planner | Orchestrator + sub-agents | Planning specialists |
+| 6. Roadmap Generator | Extended thinking + evaluator | Multi-week project planning |
+| 7. Standup Companion | Context compaction | Rolling team conversations |
+| 8. Async PM Assistant | Fire-and-forget sub-agents | **The actual app architecture** |
+
+Project 8 is the architecture. The composition:
+- Project 8's fire-and-forget loop is the main conversation engine
+- Project 2's router classifies intent inside the main agent's system prompt
+- Project 3's extraction runs inside a background worker for whiteboard imports
+- Project 4's memory persists team/convention/preference facts as Firestore docs
+- Project 5's sprint planner runs inside a background worker triggered by planning requests
+- Project 6's roadmap generator runs inside a background worker triggered by new-project requests
+- Project 7's compaction keeps the main conversation within context limits
+- The document store is your Firestore — same interface, ready to swap in production
