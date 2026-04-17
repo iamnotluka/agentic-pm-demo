@@ -1399,12 +1399,14 @@ export async function extractFromText(description: string): Promise<ExtractionRe
 }
 ```
 
-### Step 3: Hand extracted tasks off to Project 1's task creator
+### Step 3: The batch harness — `main.test.ts`
+
+Like Project 2, Project 3 ships two entry points. The batch harness is the diagnostic — it runs two canned text "artifact descriptions" through the extractor and creates the resulting tasks. It's what you use to verify extraction works without needing a phone or an image on disk.
 
 Don't re-write the task-persistence logic here. Project 1 already has `createTask` and `addNoteToTask` — reuse them, the same way Project 2 reused Project 1's tools. If you later add validation or instrumentation to `createTask`, Project 3's batch import gets it for free.
 
 ```typescript
-// project-3/main.ts
+// project-3/main.test.ts
 import { db } from "../shared/store";
 import type { Task } from "../shared/types";
 import { createTask, addNoteToTask } from "../project-1/tasks";
@@ -1485,6 +1487,117 @@ async function main() {
 main();
 ```
 
+### Step 4: Expose image import as a tool and compose into a unified REPL — `main.ts`
+
+Same pattern Project 2 used: take everything earlier projects built and wire it into one interactive entry point. The difference here is that Project 3 adds a *new capability* (vision-based extraction) that Claude should choose to use when appropriate — so it becomes a tool alongside the Project-1 CRUD tools, and the Project-2 classifier still routes the turn.
+
+**Add an agent-facing tool schema** — the one in Step 1 (`taskExtractionTool`) is an internal schema forced inside `extractFromImage` to guarantee structured output. The agent itself doesn't call it directly. The agent calls this wrapper:
+
+```typescript
+// project-3/tools.ts (add alongside taskExtractionTool)
+export const importTasksFromImageTool: Anthropic.Tool = {
+  name: "import_tasks_from_image",
+  description:
+    "Extract tasks from a local image file (whiteboard, sticky notes, handwritten TODO list, " +
+    "or screenshot of meeting notes) and create each one as a task in the store. Use this when " +
+    "the user references a local image path and asks to import, extract, or scan tasks from it.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      image_path: { type: "string", description: "Local filesystem path to the image (PNG/JPEG, max 5MB)." },
+    },
+    required: ["image_path"],
+  },
+};
+```
+
+**Resolve the path before extracting.** The user often says "whiteboard.jpg" without a path, or misspells the filename. Rather than making them always pass the full path, treat `./images/` as the convention and fuzzy-match against what's in there:
+
+```typescript
+// project-3/extract.ts (resolver helper)
+const IMAGES_DIR = "./images";
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+const stemOf = (n: string) => n.toLowerCase().replace(/\.[^.]+$/, "");
+
+function resolveImagePath(raw: string) {
+  if (existsSync(raw)) return { ok: true as const, path: raw };
+  const basename = raw.split(/[\\/]/).pop() ?? raw;
+  const direct = join(IMAGES_DIR, basename);
+  if (existsSync(direct)) return { ok: true as const, path: direct };
+  if (!existsSync(IMAGES_DIR)) return { ok: false as const, error: "No ./images/ folder" };
+  const entries = readdirSync(IMAGES_DIR).filter((f) => IMAGE_EXT_RE.test(f));
+  const target = stemOf(basename);
+  const matches = entries.filter((e) => {
+    const s = stemOf(e);
+    return s.includes(target) || target.includes(s);
+  });
+  if (matches.length === 1) return { ok: true as const, path: join(IMAGES_DIR, matches[0]) };
+  return { ok: false as const, error: "Not found", candidates: matches.length ? matches : entries };
+}
+```
+
+Three levels of forgiveness: exact path → `./images/<basename>` → fuzzy stem match inside `./images/`. If fuzzy gets multiple hits, return `candidates` so the agent can ask the user which one.
+
+**Add the matching handler** — wraps `resolveImagePath` + `extractFromImage` + the Project-1 persistence loop, returns a structured summary the agent can use in its reply:
+
+```typescript
+// project-3/extract.ts (add alongside extractFromImage)
+export async function importTasksFromImage(input: { image_path: string }) {
+  const result = await extractFromImage(input.image_path);
+  if (!result) return { error: "Failed to extract tasks from image" };
+
+  const imported: { id: string; title: string; priority: string; assignee?: string; due_date?: string }[] = [];
+  for (const task of result.tasks) {
+    const created = await createTask({
+      title: task.title, description: task.description, priority: task.priority,
+      due_date: task.due_date, assignee: task.assignee, tags: task.tags,
+    });
+    if (task.notes) {
+      await addNoteToTask({ task_id: created.id, content: task.notes, author: "artifact_import" });
+    }
+    imported.push({
+      id: created.id, title: task.title,
+      priority: task.priority ?? "medium",
+      assignee: task.assignee, due_date: task.due_date,
+    });
+  }
+
+  return {
+    source: result.source_description,
+    confidence: result.confidence,
+    caveats: result.caveats,
+    count: imported.length,
+    imported,
+  };
+}
+```
+
+**Compose the REPL** — identical shape to Project 2's integrated `main.ts`, but with the image-import tool appended and one extra rule in `BASE_RULES` telling the agent when to reach for it:
+
+```typescript
+// project-3/main.ts (sketch — full file in the repo)
+import { tools as taskTools } from "../project-1/tools";
+import { importTasksFromImage } from "./extract";
+import { importTasksFromImageTool } from "./tools";
+// ... plus the Project-1 handlers, Project-2 classifier and SPECIALIST_PROMPTS,
+// the shared runTurn loop, a dispatcher, and the buildSystem(category) helper
+// from Project 2.
+
+const tools = [...taskTools, importTasksFromImageTool];
+
+const BASE_RULES = `...same guardrails as Project 2's main.ts, plus:
+- If the user references a local image, use import_tasks_from_image with the filename —
+  the handler looks in ./images/ and fuzzy-matches close spellings, so you don't need to
+  guess a full path.
+- If the tool returns \`candidates\` without an \`imported\` list, the name was ambiguous
+  or not found — relay the candidates to the user and ask which one they meant.`;
+
+// dispatcher adds one line: import_tasks_from_image: importTasksFromImage
+// The REPL loop is identical to Project 2's main.ts.
+```
+
+No changes to the tool loop, no new shared modules, no fresh dispatcher pattern — Project 3 just adds one capability to the same agent.
+
 ### What to notice
 
 1. `tool_choice: { type: "tool", name: "extract_tasks_from_image" }` forces Claude to call the tool — you get guaranteed JSON structure every time
@@ -1492,17 +1605,36 @@ main();
 3. "Think step by step" about visual hierarchy before extracting catches grouping signals (columns, colors)
 4. One API call → multiple tasks extracted → multiple documents written. Vision + tool = batch import.
 5. Notes from the artifact get attached as a subcollection — the PM context is preserved
-6. The same tool schema works for real images — just call `extractFromImage(path)` with a photo
+6. Two schemas live side by side: the internal `taskExtractionTool` (forces structured output inside the vision sub-call) and the agent-facing `importTasksFromImageTool` (tells the router-driven agent when to reach for this capability). Different audiences, different jobs.
+7. `main.ts` composes 1+2+3 cleanly because each layer exports what the next layer needs: Project 1 exports tools + handlers, Project 2 exports the classifier + specialist prompts, Project 3 adds one tool and plugs in.
 
 ### Run this right now
 
-Run `npx ts-node project-3/main.ts`. Same runner as Projects 1 and 2 — no per-project config needed. It feeds two text descriptions of artifacts (a whiteboard with TO DO / DOING / DONE columns, and a sticky-note corkboard) through the extractor and hands each extracted task off to Project 1's `createTask`. Each row prints with its inferred assignee, priority, and due date.
+Project 3 ships two entry points, just like Project 2.
 
-Check `data/tasks/` after — the documents are really there, and red-underlined items came back as `critical`, starred items as `high`. If the dashboard is running, they show up under the right project group immediately.
+**1. Batch extraction demo** — `npx ts-node project-3/main.test.ts`
 
-Then swap `extractFromText(...)` for `extractFromImage("./my-whiteboard.jpg")` with an actual photo from your phone. Same code, real image.
+Feeds two canned text descriptions of artifacts (a whiteboard with TO DO / DOING / DONE columns, and a sticky-note corkboard) through the extractor and hands each extracted task off to Project 1's `createTask`. Red-underlined items come back as `critical`, starred items as `high`. Good for verifying extraction works before you have an image.
 
-**New vs. Project 2:** Project 2 could route any text request to the right specialist, but everything had to arrive as text — you had to type out tasks one at a time. Now a single image (or a single planning-meeting paste) creates 8 tasks at once, with priorities, assignees, and due dates pulled from visual or contextual cues you never had to type.
+**2. The unified PM agent** — `npx ts-node project-3/main.ts`
+
+This is Projects 1 + 2 + 3 in one REPL. Project-1 CRUD tools, Project-2 classifier-driven routing, and the new Project-3 image-import tool, all available to the same agent. Try a sequence like:
+
+```
+You: What's on my plate for today?
+  [routed -> progress query]
+You: Add a task to fix the login bug, high priority, due Friday
+  [routed -> task creation]
+You: Import tasks from ./images/whiteboard.jpg
+  [routed -> task creation]
+  -> import_tasks_from_image({"image_path":"./images/whiteboard.jpg"})
+```
+
+Put any image at the path you mention — a phone photo of a to-do list works. PNG or JPEG, under 5MB.
+
+Check `data/tasks/` after — the documents are really there. If the dashboard is running, they show up under the right project group immediately.
+
+**New vs. Project 2:** Project 2 could route any text request to the right specialist, but everything had to arrive as text — you had to type out tasks one at a time. Now a single image creates multiple tasks at once with priorities, assignees, and due dates pulled from visual cues you never had to type. Same REPL, same router, same specialists — one extra tool.
 
 ### Stretch goals
 

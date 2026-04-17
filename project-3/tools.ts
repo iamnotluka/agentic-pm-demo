@@ -1,5 +1,30 @@
 import Anthropic from "@anthropic-ai/sdk";
 
+export const importTasksFromImageTool: Anthropic.Tool = {
+  name: "import_tasks_from_image",
+  description:
+    "Extract tasks from a local image file (whiteboard, sticky notes, handwritten TODO list, " +
+    "or screenshot of meeting notes) and create each one as a task in the store. Use this when " +
+    "the user references a local image and asks to import, extract, or scan tasks from it. " +
+    "Returns the list of created task IDs plus any caveats from the vision step. " +
+    "If the tool returns `candidates`, the name was ambiguous or not found — surface the list " +
+    "to the user and ask which one they meant.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      image_path: {
+        type: "string",
+        description:
+          "Image file reference. By convention, images live in ./images/ — you can pass just " +
+          "a filename (e.g. 'whiteboard.jpg') and the handler will look there. A full path " +
+          "(./my-folder/pic.png) also works. Fuzzy matching is applied inside ./images/, so " +
+          "close spellings resolve. Supported formats: PNG, JPEG, GIF, WebP. Max 5MB.",
+      },
+    },
+    required: ["image_path"],
+  },
+};
+
 export const taskExtractionTool: Anthropic.Tool = {
   name: "extract_tasks_from_image",
   description:
@@ -22,6 +47,14 @@ export const taskExtractionTool: Anthropic.Tool = {
             description: {
               type: "string",
               description: "Longer description if context is visible",
+            },
+            status: {
+              type: "string",
+              enum: ["todo", "in_progress", "review", "blocked", "done"],
+              description:
+                "Inferred from visual context — DONE column / strikethrough / check mark -> done; " +
+                "DOING or IN PROGRESS column -> in_progress; REVIEW column -> review; anything " +
+                "marked blocked -> blocked; everything else -> todo.",
             },
             priority: {
               type: "string",

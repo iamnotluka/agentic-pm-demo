@@ -1,0 +1,13 @@
+{
+  "title": "Refactor auth middleware",
+  "description": "Refactor the authentication middleware. Has two stars (high priority) and a deadline of Friday.",
+  "status": "todo",
+  "priority": "high",
+  "due_date": "2026-04-17",
+  "tags": [
+    "TO DO",
+    "backend"
+  ],
+  "created_at": "2026-04-17T03:34:11.233Z",
+  "updated_at": "2026-04-17T03:34:11.234Z"
+}

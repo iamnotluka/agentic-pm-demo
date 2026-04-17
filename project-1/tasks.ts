@@ -10,6 +10,7 @@ function now(): string {
 export async function createTask(input: {
     title: string;
     description?: string;
+    status?: Task["status"];
     priority?: Task["priority"];
     due_date?: string;
     assignee?: string;
@@ -17,10 +18,11 @@ export async function createTask(input: {
     tags?: string[];
     estimated_hours?: number;
 }) {
+    const status = input.status ?? "todo";
     const task: Task = {
         title: input.title,
         description: input.description,
-        status: "todo",
+        status,
         priority: input.priority ?? "medium",
         due_date: input.due_date,
         assignee: input.assignee,
@@ -28,7 +30,8 @@ export async function createTask(input: {
         tags: input.tags,
         estimated_hours: input.estimated_hours,
         created_at: now(),
-        updated_at: now()
+        updated_at: now(),
+        completed_at: status === "done" ? now() : undefined,
     };
 
     const ref = await tasks.add(task);
