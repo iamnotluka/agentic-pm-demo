@@ -54,11 +54,13 @@ MEMORY (cross-session context):
   see what you already know about this user's team, conventions, and preferences. You
   don't need to re-read every turn — once memory is in the conversation, use it from
   context.
-- When you learn something durable, save it with memory_write. Standard keys:
-  * team_members — { name, role, skills, current_focus }[]
-  * project_conventions — sprint_length, standup_time, definition_of_done, naming
-  * user_preferences — communication style, report format, tone
-  * recurring_themes — observations like "auth work always slips past estimates"
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
 - When the user corrects you ("Bob moved to the platform team"), use memory_update to
   merge only the changed fields — don't overwrite the whole document.
 - DO NOT store task data in memory. Tasks live in the tasks collection — use create_task,

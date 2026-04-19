@@ -1839,13 +1839,36 @@ export async function memoryRead(input: { key?: string }): Promise<string> {
     .join("\n");
 }
 
+// The schema says `content` is an object, but models occasionally send a JSON-encoded
+// string or a bare array. Spreading a string into a doc produces numeric-keyed garbage
+// ("0": "[", "1": "{", ...) because strings are indexable; spreading an array does
+// something similar. Coerce defensively so a small model slip doesn't corrupt the doc.
+function coerceToObject(
+  value: unknown,
+  arrayKey = "items",
+): Record<string, unknown> {
+  let v = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return { value: v };
+    }
+  }
+  if (Array.isArray(v)) return { [arrayKey]: v };
+  if (v && typeof v === "object") return v as Record<string, unknown>;
+  return { value: v };
+}
+
 export async function memoryWrite(input: {
   key: string;
-  content: Record<string, unknown>;
+  content: Record<string, unknown> | unknown[] | string;
   summary: string;
 }): Promise<string> {
+  const arrayKey = input.key === "team_members" ? "members" : "items";
+  const content = coerceToObject(input.content, arrayKey);
   await memories.doc(input.key).set({
-    ...input.content,
+    ...content,
     summary: input.summary,
     updated_at: new Date().toISOString(),
   });
@@ -1854,12 +1877,14 @@ export async function memoryWrite(input: {
 
 export async function memoryUpdate(input: {
   key: string;
-  fields: Record<string, unknown>;
+  fields: Record<string, unknown> | unknown[] | string;
 }): Promise<string> {
   const snap = await memories.doc(input.key).get();
   if (!snap.exists) return `No memory: ${input.key}`;
+  const arrayKey = input.key === "team_members" ? "members" : "items";
+  const fields = coerceToObject(input.fields, arrayKey);
   await memories.doc(input.key).update({
-    ...input.fields,
+    ...fields,
     updated_at: new Date().toISOString(),
   });
   return `Updated memory: ${input.key}`;
@@ -1901,7 +1926,14 @@ export const memoryTools: Anthropic.Tool[] = [
           description:
             "Memory key. Conventions: 'team_members', 'project_conventions', 'user_preferences', 'recurring_themes'",
         },
-        content: { type: "object", description: "Structured data to remember" },
+        content: {
+          type: "object",
+          description:
+            "Structured data to remember as a JSON OBJECT (not a stringified object, " +
+            "not a bare array). If you need to store a list, wrap it under a field — " +
+            "e.g. { members: [...] } for team_members, { themes: [...] } for " +
+            "recurring_themes. Do NOT pass JSON-encoded strings; pass the actual object.",
+        },
         summary: { type: "string", description: "One-line summary of this memory" },
       },
       required: ["key", "content", "summary"],
@@ -1914,7 +1946,13 @@ export const memoryTools: Anthropic.Tool[] = [
       type: "object" as const,
       properties: {
         key: { type: "string" },
-        fields: { type: "object", description: "Fields to merge in" },
+        fields: {
+          type: "object",
+          description:
+            "Fields to merge in as a JSON OBJECT (not a stringified object, not a bare " +
+            "array). Wrap lists under a field (e.g. { members: [...] }). Do NOT pass " +
+            "JSON-encoded strings; pass the actual object.",
+        },
       },
       required: ["key", "fields"],
     },
@@ -2117,11 +2155,13 @@ IMAGES:
 MEMORY (cross-session context):
 - On the FIRST turn of each run (when history is empty), call memory_read with no key to
   see what you already know about this user's team, conventions, and preferences.
-- When you learn something durable, save it with memory_write. Standard keys:
-  * team_members — { name, role, skills, current_focus }[]
-  * project_conventions — sprint_length, standup_time, definition_of_done, naming
-  * user_preferences — communication style, report format, tone
-  * recurring_themes — observations like "auth work always slips past estimates"
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
 - When the user corrects you, use memory_update to merge only the changed fields.
 - DO NOT store task data in memory. Tasks live in the tasks collection.
 - Reference memories naturally. "Oh right, Alice is on backend" reads better than
@@ -2618,11 +2658,13 @@ IMAGES:
 MEMORY (cross-session context):
 - On the FIRST turn of each run (when history is empty), call memory_read with no key to
   see what you already know about this user's team, conventions, and preferences.
-- When you learn something durable, save it with memory_write. Standard keys:
-  * team_members — { name, role, skills, current_focus }[]
-  * project_conventions — sprint_length, standup_time, definition_of_done, naming
-  * user_preferences — communication style, report format, tone
-  * recurring_themes — observations like "auth work always slips past estimates"
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
 - When the user corrects you, use memory_update to merge only the changed fields.
 - DO NOT store task data in memory. Tasks live in the tasks collection.
 - Reference memories naturally.
@@ -2650,7 +2692,13 @@ const dispatcher: ToolDispatcher = async (name, input) => {
     memory_write: memoryWrite,
     memory_update: memoryUpdate,
     memory_delete: memoryDelete,
-    plan_sprint: planSprint,
+    plan_sprint: (i: any) =>
+      planSprint(i, {
+        onPhase: (phase, detail) => {
+          const label = detail ? `${phase}: ${detail}` : phase;
+          console.log(`     [plan_sprint] ${label}`);
+        },
+      }),
   };
   const handler = handlers[name];
   if (!handler) throw new Error(`Unknown tool: ${name}`);
@@ -2741,12 +2789,20 @@ You: Add a critical-priority task to implement the OAuth callback
   [routed -> task creation]
   -> create_task({"title":"Implement OAuth callback","priority":"critical"})
 You: Plan a 2-week sprint focused on auth
-  [routed -> task creation]
+  [routed -> planning]
   -> plan_sprint({"request":"Plan a 2-week sprint focused on auth"})
+     [plan_sprint] orchestrator
+     [plan_sprint] delegating: capacity_planner, priority_analyst, dependency_resolver
+     [plan_sprint] specialist_done: priority_analyst (612 chars)
+     [plan_sprint] specialist_done: capacity_planner (847 chars)
+     [plan_sprint] specialist_done: dependency_resolver (893 chars)
+     [plan_sprint] synthesizing
 Bot: Here's the plan...
 ```
 
 Turn 1 persists team context via memory. Turn 2 adds work to the backlog. Turn 3 delegates to three specialists in parallel against exactly that team and backlog — no extra prompting needed. Quit, re-run tomorrow, and the sprint plan still draws on the same team because memory carried it across.
+
+The `[plan_sprint] …` lines come from the `onPhase` callback the dispatcher passes through. Without them the REPL would look frozen for ~30–60s — `plan_sprint` fires five Sonnet calls (orchestrator → 3 parallel specialists → synthesizer) and none of them surface through the outer tool-use line. Surfacing phases is the easy fix, and it's why `planSprint` took `onPhase` as an option in the first place: the batch demo uses it to reproduce the three-phase log, the REPL uses it for a live heartbeat.
 
 **New vs. Project 4:** Projects 1–4 were one-Claude-call-at-a-time. Even the router in Project 2 was a single call deciding which specialist to invoke. Now a single user request fans out to multiple Claude calls running concurrently, each with a different system prompt and focus, then gets synthesized. That's real delegation — not one agent picking a tool, but one agent coordinating several agents — and it slots cleanly behind a single tool so the outer REPL doesn't know or care that the tool expanded into four parallel LLM calls under the hood.
 

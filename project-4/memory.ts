@@ -19,13 +19,32 @@ export async function memoryRead(input: { key?: string }): Promise<string> {
     .join("\n");
 }
 
+function coerceToObject(
+  value: unknown,
+  arrayKey = "items",
+): Record<string, unknown> {
+  let v = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return { value: v };
+    }
+  }
+  if (Array.isArray(v)) return { [arrayKey]: v };
+  if (v && typeof v === "object") return v as Record<string, unknown>;
+  return { value: v };
+}
+
 export async function memoryWrite(input: {
   key: string;
-  content: Record<string, unknown>;
+  content: Record<string, unknown> | unknown[] | string;
   summary: string;
 }): Promise<string> {
+  const arrayKey = input.key === "team_members" ? "members" : "items";
+  const content = coerceToObject(input.content, arrayKey);
   await memories.doc(input.key).set({
-    ...input.content,
+    ...content,
     summary: input.summary,
     updated_at: new Date().toISOString(),
   });
@@ -34,12 +53,14 @@ export async function memoryWrite(input: {
 
 export async function memoryUpdate(input: {
   key: string;
-  fields: Record<string, unknown>;
+  fields: Record<string, unknown> | unknown[] | string;
 }): Promise<string> {
   const snap = await memories.doc(input.key).get();
   if (!snap.exists) return `No memory: ${input.key}`;
+  const arrayKey = input.key === "team_members" ? "members" : "items";
+  const fields = coerceToObject(input.fields, arrayKey);
   await memories.doc(input.key).update({
-    ...input.fields,
+    ...fields,
     updated_at: new Date().toISOString(),
   });
   return `Updated memory: ${input.key}`;
@@ -81,7 +102,14 @@ export const memoryTools: Anthropic.Tool[] = [
           description:
             "Memory key. Conventions: 'team_members', 'project_conventions', 'user_preferences', 'recurring_themes'",
         },
-        content: { type: "object", description: "Structured data to remember" },
+        content: {
+          type: "object",
+          description:
+            "Structured data to remember as a JSON OBJECT (not a stringified object, " +
+            "not a bare array). If you need to store a list, wrap it under a field — " +
+            "e.g. { members: [...] } for team_members, { themes: [...] } for " +
+            "recurring_themes. Do NOT pass JSON-encoded strings; pass the actual object.",
+        },
         summary: { type: "string", description: "One-line summary of this memory" },
       },
       required: ["key", "content", "summary"],
@@ -94,7 +122,13 @@ export const memoryTools: Anthropic.Tool[] = [
       type: "object" as const,
       properties: {
         key: { type: "string" },
-        fields: { type: "object", description: "Fields to merge in" },
+        fields: {
+          type: "object",
+          description:
+            "Fields to merge in as a JSON OBJECT (not a stringified object, not a bare " +
+            "array). Wrap lists under a field (e.g. { members: [...] }). Do NOT pass " +
+            "JSON-encoded strings; pass the actual object.",
+        },
       },
       required: ["key", "fields"],
     },
