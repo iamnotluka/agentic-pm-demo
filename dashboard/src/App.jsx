@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 const WS_URL = "ws://localhost:3737";
 const IMPLICIT = Symbol("implicit");
+
+function Markdown({ children, className }) {
+  if (typeof children !== "string" || !children.trim()) return null;
+  return (
+    <div className={`md ${className ?? ""}`}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>
+    </div>
+  );
+}
 
 function splitPath(filePath) {
   const withoutExt = filePath.replace(/\.json$/, "");
@@ -140,7 +151,7 @@ function TaskNotes({ notesDocs }) {
             <span className="note-author">@{note.author ?? "unknown"}</span>
             <span className="note-time">{formatRelative(note.created_at)}</span>
           </div>
-          <div className="note-content">{note.content}</div>
+          <Markdown className="note-content">{note.content}</Markdown>
         </div>
       ))}
     </div>
@@ -170,7 +181,7 @@ function TaskCard({ docId, data, collections }) {
           </span>
         )}
       </div>
-      {data.description && <div className="desc">{data.description}</div>}
+      {data.description && <Markdown className="desc">{data.description}</Markdown>}
       <div className="meta">
         {data.due_date && (
           <span className={overdue ? "overdue" : ""}>due {data.due_date}</span>
@@ -236,10 +247,257 @@ function TasksCollection({ collections }) {
   );
 }
 
+const PROJECT_STATUS_LABEL = {
+  planning: "Planning",
+  active: "Active",
+  on_hold: "On hold",
+  completed: "Completed",
+};
+
+function RoadmapPlan({ content, label }) {
+  if (typeof content !== "string" || !content.trim()) {
+    return <div className="notes-empty">empty note</div>;
+  }
+
+  let parsed;
+  try {
+    const doc = new DOMParser().parseFromString(content, "text/xml");
+    if (doc.querySelector("parsererror")) parsed = null;
+    else if (doc.documentElement?.tagName !== "plan") parsed = null;
+    else parsed = doc;
+  } catch {
+    parsed = null;
+  }
+
+  if (!parsed) {
+    return (
+      <div className="roadmap-plan">
+        {label && <div className="roadmap-plan-label">{label}</div>}
+        <pre>{content}</pre>
+      </div>
+    );
+  }
+
+  const overview = parsed.querySelector("overview")?.textContent?.trim();
+  const phases = [...parsed.querySelectorAll("phase")].map((p) => ({
+    number: p.getAttribute("number"),
+    name: p.getAttribute("name"),
+    weeks: p.getAttribute("weeks"),
+    goal: p.querySelector("goal")?.textContent?.trim(),
+    milestones: [...p.querySelectorAll("milestone")].map((m) => ({
+      week: m.getAttribute("week"),
+      text: m.textContent?.trim(),
+    })),
+    tasks: [...p.querySelectorAll("task")].map((t) => ({
+      title: t.getAttribute("title"),
+      assignee: t.getAttribute("assignee"),
+      estimated_hours: t.getAttribute("estimated_hours"),
+      depends_on: t.getAttribute("depends_on"),
+    })),
+  }));
+  const criticalPath = parsed.querySelector("critical_path")?.textContent?.trim();
+  const risks = parsed.querySelector("risks")?.textContent?.trim();
+
+  return (
+    <div className="roadmap-plan">
+      {label && <div className="roadmap-plan-label">{label}</div>}
+      {overview && (
+        <div className="plan-section">
+          <div className="plan-section-title">Overview</div>
+          <Markdown className="plan-prose">{overview}</Markdown>
+        </div>
+      )}
+      {phases.length > 0 && (
+        <div className="plan-section">
+          <div className="plan-section-title">Phases</div>
+          {phases.map((ph, idx) => (
+            <div key={idx} className="plan-phase">
+              <div className="plan-phase-header">
+                <span className="plan-phase-num">
+                  {ph.number ? `Phase ${ph.number}` : `Phase ${idx + 1}`}
+                </span>
+                {ph.name && <span className="plan-phase-name">{ph.name}</span>}
+                {ph.weeks && <span className="plan-phase-weeks">weeks {ph.weeks}</span>}
+              </div>
+              {ph.goal && <Markdown className="plan-phase-goal">{ph.goal}</Markdown>}
+              {ph.milestones.length > 0 && (
+                <div className="plan-milestones">
+                  <div className="plan-sub-title">Milestones</div>
+                  <ul>
+                    {ph.milestones.map((m, i) => (
+                      <li key={i}>
+                        {m.week && <span className="plan-week">week {m.week}</span>}
+                        {m.text}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {ph.tasks.length > 0 && (
+                <div className="plan-tasks">
+                  <div className="plan-sub-title">Tasks</div>
+                  {ph.tasks.map((t, i) => (
+                    <div key={i} className="plan-task">
+                      <span className="plan-task-title">{t.title ?? "(untitled)"}</span>
+                      <span className="plan-task-meta">
+                        {t.assignee && <span>@{t.assignee}</span>}
+                        {t.estimated_hours && <span>{t.estimated_hours}h</span>}
+                        {t.depends_on && <span>depends: {t.depends_on}</span>}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {criticalPath && (
+        <div className="plan-section">
+          <div className="plan-section-title">Critical path</div>
+          <Markdown className="plan-prose">{criticalPath}</Markdown>
+        </div>
+      )}
+      {risks && (
+        <div className="plan-section">
+          <div className="plan-section-title">Risks</div>
+          <Markdown className="plan-prose">{risks}</Markdown>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RoadmapCard({ docId, data, collections }) {
+  const notesPath = `projects/${docId}/notes`;
+  const notesDocs = collections[notesPath] ?? {};
+  const noteEntries = Object.entries(notesDocs)
+    .filter(([, d]) => d !== IMPLICIT)
+    .map(([id, d]) => ({ id, ...d }))
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+
+  const dateRange = data === IMPLICIT
+    ? null
+    : [data.start_date, data.end_date].filter(Boolean).join(" → ") ||
+      (data.start_date ? `${data.start_date} →` : null);
+
+  return (
+    <div className="project-card">
+      <div className="row1">
+        {data !== IMPLICIT && data.status && (
+          <span className={`status project-status-${data.status}`}>
+            {PROJECT_STATUS_LABEL[data.status] ?? data.status}
+          </span>
+        )}
+        <span className="title">
+          {data !== IMPLICIT ? (data.name ?? "(untitled)") : "(notes only)"}
+        </span>
+      </div>
+      {data !== IMPLICIT && data.description && (
+        <Markdown className="desc">{data.description}</Markdown>
+      )}
+      {data !== IMPLICIT && (
+        <div className="meta">
+          {data.owner && <span>@{data.owner}</span>}
+          {dateRange && <span>{dateRange}</span>}
+        </div>
+      )}
+      <div className="doc-id">{docId}</div>
+      {noteEntries.length === 0 ? (
+        <div className="notes-empty">no roadmap generated yet</div>
+      ) : (
+        noteEntries.map((note, idx) => (
+          <RoadmapPlan
+            key={note.id}
+            content={note.content}
+            label={
+              noteEntries.length > 1
+                ? `Revision ${noteEntries.length - idx} · ${formatRelative(note.created_at)}`
+                : formatRelative(note.created_at)
+            }
+          />
+        ))
+      )}
+    </div>
+  );
+}
+
+function ProjectsCollection({ collections }) {
+  const docs = collections["projects"] ?? {};
+  const ids = Object.keys(docs).sort();
+  if (ids.length === 0) return null;
+  return (
+    <section className="collection projects-collection">
+      <h2>projects</h2>
+      {ids.map((id) => (
+        <RoadmapCard key={id} docId={id} data={docs[id]} collections={collections} />
+      ))}
+    </section>
+  );
+}
+
+function MemoryCard({ docId, data }) {
+  if (data === IMPLICIT) {
+    return (
+      <div className="memory-card">
+        <div className="memory-key">{docId}</div>
+        <div className="implicit">(no document)</div>
+      </div>
+    );
+  }
+  const { summary, updated_at, ...rest } = data;
+  const hasDetails = Object.keys(rest).length > 0;
+  return (
+    <div className="memory-card">
+      <div className="memory-header">
+        <span className="memory-key">{docId}</span>
+        {updated_at && <span className="memory-time">{formatRelative(updated_at)}</span>}
+      </div>
+      {summary && <div className="memory-summary">{summary}</div>}
+      {hasDetails && (
+        <details className="memory-details">
+          <summary>details</summary>
+          <pre>{JSON.stringify(rest, null, 2)}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function MemoryCollection({ collections, colls }) {
+  const active = colls.filter(
+    (c) => Object.keys(collections[c] ?? {}).length > 0
+  );
+  if (active.length === 0) return null;
+  return (
+    <>
+      {active.map((path) => {
+        const docs = collections[path] ?? {};
+        const ids = Object.keys(docs).sort();
+        return (
+          <section key={path} className="collection memory-collection">
+            <h2>{path}</h2>
+            {ids.map((id) => (
+              <MemoryCard key={id} docId={id} data={docs[id]} />
+            ))}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+const TAB_DEFS = [
+  { id: "tasks", label: "Tasks", colls: ["tasks"] },
+  { id: "roadmaps", label: "Roadmaps", colls: ["projects"] },
+  { id: "memory", label: "Memory", colls: ["memories", "team"] },
+];
+
 export default function App() {
   const [tree, setTree] = useState({});
   const [connected, setConnected] = useState(false);
   const [pulse, setPulse] = useState(false);
+  const [tab, setTab] = useState(null);
   const pulseTimer = useRef(null);
 
   useEffect(() => {
@@ -288,6 +546,33 @@ export default function App() {
 
   const docCount = Object.keys(tree).length;
 
+  const knownColls = new Set(TAB_DEFS.flatMap((t) => t.colls));
+  const otherColls = topLevel.filter((c) => !knownColls.has(c));
+
+  const countFor = (colls) =>
+    colls.reduce(
+      (n, c) =>
+        n +
+        Object.values(collections[c] ?? {}).filter((d) => d !== IMPLICIT).length,
+      0,
+    );
+
+  const visibleTabs = [
+    ...TAB_DEFS.filter((t) => countFor(t.colls) > 0),
+    ...(otherColls.length > 0
+      ? [{ id: "other", label: "Other", colls: otherColls }]
+      : []),
+  ];
+
+  const visibleIds = visibleTabs.map((t) => t.id).join(",");
+  useEffect(() => {
+    if (!visibleTabs.some((t) => t.id === tab)) {
+      setTab(visibleTabs[0]?.id ?? null);
+    }
+  }, [visibleIds]);
+
+  const activeTab = visibleTabs.find((t) => t.id === tab) ?? visibleTabs[0];
+
   return (
     <div className="app">
       <header>
@@ -297,18 +582,40 @@ export default function App() {
         </span>
         <span className="count">{docCount} docs</span>
       </header>
-      {topLevel.length === 0 ? (
+      {visibleTabs.length === 0 ? (
         <p className="empty">
           No data yet. Waiting for writes to <code>../data/</code>.
         </p>
       ) : (
-        topLevel.map((c) =>
-          c === "tasks" ? (
-            <TasksCollection key={c} collections={collections} />
-          ) : (
-            <Collection key={c} path={c} collections={collections} />
-          )
-        )
+        <>
+          <nav className="tab-bar">
+            {visibleTabs.map((t) => (
+              <button
+                key={t.id}
+                className={`tab ${activeTab?.id === t.id ? "active" : ""}`}
+                onClick={() => setTab(t.id)}
+              >
+                {t.label}
+                <span className="tab-badge">{countFor(t.colls)}</span>
+              </button>
+            ))}
+          </nav>
+          <div className="tab-panel">
+            {activeTab?.id === "tasks" && (
+              <TasksCollection collections={collections} />
+            )}
+            {activeTab?.id === "roadmaps" && (
+              <ProjectsCollection collections={collections} />
+            )}
+            {activeTab?.id === "memory" && (
+              <MemoryCollection collections={collections} colls={activeTab.colls} />
+            )}
+            {activeTab?.id === "other" &&
+              activeTab.colls.map((c) => (
+                <Collection key={c} path={c} collections={collections} />
+              ))}
+          </div>
+        </>
       )}
     </div>
   );

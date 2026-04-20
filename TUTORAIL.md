@@ -2877,15 +2877,20 @@ Specific risks with proposed mitigations.
 </risks>
 </plan>`;
 
-  const response = await client.messages.create({
+  // Streaming is required for requests whose worst-case runtime could exceed 10 minutes.
+  // With max_tokens: 32000 and extended thinking enabled, non-streaming calls fail fast
+  // at the SDK layer. finalMessage() collects the stream and returns the same Message
+  // shape we'd get from a non-streaming call, so downstream code doesn't change.
+  const stream = client.messages.stream({
     model: MODEL,
-    max_tokens: 8000,
+    max_tokens: 32000,
     thinking: {
       type: "enabled",
-      budget_tokens: 4000,
+      budget_tokens: 8000,
     },
     messages: [{ role: "user", content: prompt }],
   });
+  const response = await stream.finalMessage();
 
   let thinking = "";
   let plan = "";
@@ -2910,7 +2915,30 @@ export interface EvalResult {
   criteria: Record<string, { score: "PASS" | "FAIL"; detail: string }>;
 }
 
+// Local structural check — the LLM is unreliable at noticing the plan was truncated
+// mid-output, but a regex over the raw text catches that instantly. If the plan isn't
+// closed or sections are missing, we fail fast and feed the generator a specific repair
+// instruction instead of letting a good-looking-but-incomplete plan slip through.
+function checkCompleteness(plan: string): { score: "PASS" | "FAIL"; detail: string } {
+  const issues: string[] = [];
+  if (!/<plan\b/i.test(plan)) issues.push("missing opening <plan>");
+  if (!/<\/plan>\s*$/i.test(plan.trim())) issues.push("missing closing </plan> (plan may be truncated mid-output)");
+  if (!/<overview>[\s\S]*?<\/overview>/i.test(plan)) issues.push("missing <overview>");
+  const phaseOpens = (plan.match(/<phase\b/gi) ?? []).length;
+  const phaseCloses = (plan.match(/<\/phase>/gi) ?? []).length;
+  if (phaseOpens === 0) issues.push("no <phase> elements found");
+  if (phaseOpens !== phaseCloses) issues.push(`phase tags unbalanced: ${phaseOpens} opens vs ${phaseCloses} closes`);
+  if (!/<critical_path>[\s\S]*?<\/critical_path>/i.test(plan)) issues.push("missing <critical_path>");
+  if (!/<risks>[\s\S]*?<\/risks>/i.test(plan)) issues.push("missing <risks>");
+  if (issues.length === 0) {
+    return { score: "PASS", detail: `${phaseOpens} phases, all required sections present and closed` };
+  }
+  return { score: "FAIL", detail: issues.join("; ") };
+}
+
 export async function evaluateRoadmap(plan: string, brief: string): Promise<EvalResult> {
+  const completeness = checkCompleteness(plan);
+
   const response = await client.messages.create({
     model: MODEL,
     max_tokens: 1500,
@@ -2948,10 +2976,12 @@ Evaluate each criterion:
 
   const text = response.content[0].type === "text" ? response.content[0].text : "";
   const overallMatch = text.match(/<overall score="(PASS|FAIL)">([\s\S]*?)<\/overall>/);
-  const passed = overallMatch?.[1] === "PASS";
-  const feedback = overallMatch?.[2]?.trim() ?? text;
+  const llmPassed = overallMatch?.[1] === "PASS";
+  const llmFeedback = overallMatch?.[2]?.trim() ?? text;
 
-  const criteria: EvalResult["criteria"] = {};
+  const criteria: EvalResult["criteria"] = {
+    completeness,
+  };
   const matches = [
     ...text.matchAll(
       /<criterion name="(\w+)" score="(PASS|FAIL)">([\s\S]*?)<\/criterion>/g,
@@ -2961,72 +2991,142 @@ Evaluate each criterion:
     criteria[m[1]] = { score: m[2] as "PASS" | "FAIL", detail: m[3].trim() };
   }
 
+  const passed = llmPassed && completeness.score === "PASS";
+  const feedback =
+    completeness.score === "FAIL"
+      ? `STRUCTURAL COMPLETENESS FAILED: ${completeness.detail}. Re-emit the entire plan with every required section closed. ${llmFeedback}`
+      : llmFeedback;
+
   return { passed, feedback, criteria };
 }
 ```
 
-### Step 3: The optimization loop
+### Step 3: Expose the optimization loop as a tool — `roadmap.ts`
+
+The core of Project 6 is the generator-evaluator loop: generate, evaluate, revise, stop when it passes or max iterations hits. To fit into the same REPL as Projects 1–5, extract that loop into a standalone function with a tool schema wrapper. The batch demo calls the function directly; the REPL exposes it as `generate_roadmap` and lets the agent invoke it when a user asks for a multi-week project plan.
 
 ```typescript
-// project-6/main.ts
+// project-6/roadmap.ts
+import Anthropic from "@anthropic-ai/sdk";
 import { db } from "../shared/store";
-import type { Project, Task } from "../shared/types";
+import type { Project } from "../shared/types";
 import { generateRoadmap } from "./generator";
-import { evaluateRoadmap } from "./evaluator";
+import { evaluateRoadmap, type EvalResult } from "./evaluator";
 
-async function createRoadmap(brief: string, maxIterations = 3) {
-  console.log("=".repeat(50));
-  console.log("GENERATING ROADMAP");
-  console.log("=".repeat(50));
+export async function createRoadmap(
+  input: { brief: string; max_iterations?: number },
+  opts: { onPhase?: (phase: string, detail?: string) => void } = {},
+) {
+  const maxIterations = input.max_iterations ?? 3;
+  const { onPhase } = opts;
 
   let feedback = "";
   let plan = "";
   let thinking = "";
-  let evaluation;
+  let evaluation: EvalResult | undefined;
+  let attempts = 0;
 
   for (let attempt = 1; attempt <= maxIterations; attempt++) {
-    console.log(`\n--- Attempt ${attempt} ---`);
+    attempts = attempt;
+    onPhase?.("attempt_start", `${attempt}/${maxIterations}`);
 
-    const result = await generateRoadmap(brief, feedback);
+    const result = await generateRoadmap(input.brief, feedback);
     thinking = result.thinking;
     plan = result.plan;
-    console.log(`Thinking: ${thinking.length} chars of reasoning`);
-    console.log(`Plan: ${plan.length} chars`);
+    onPhase?.(
+      "generated",
+      `${thinking.length} chars thinking, ${plan.length} chars plan`,
+    );
 
-    evaluation = await evaluateRoadmap(plan, brief);
-    console.log("\nEvaluation:");
-    for (const [name, result] of Object.entries(evaluation.criteria)) {
-      console.log(`  ${name}: ${result.score} — ${result.detail.slice(0, 80)}...`);
-    }
+    evaluation = await evaluateRoadmap(plan, input.brief);
+    const pass = Object.values(evaluation.criteria).filter(
+      (c) => c.score === "PASS",
+    ).length;
+    const total = Object.keys(evaluation.criteria).length;
+    onPhase?.(
+      "evaluated",
+      `${pass}/${total} criteria passed, overall ${evaluation.passed ? "PASS" : "FAIL"}`,
+    );
 
-    if (evaluation.passed) {
-      console.log(`\nPlan PASSED on attempt ${attempt}!`);
-      break;
-    }
-
-    console.log(`\nPlan FAILED. Revising...`);
+    if (evaluation.passed) break;
     feedback = evaluation.feedback;
   }
 
-  // Save as a project document
+  onPhase?.("saving");
   const projectRef = await db.collection<Project>("projects").add({
-    name: brief.split("\n")[0].slice(0, 50),
-    description: brief,
+    name: input.brief.split("\n")[0].slice(0, 50),
+    description: input.brief,
     owner: "user",
     start_date: new Date().toISOString().split("T")[0],
     status: "planning",
   });
-
-  // Save the plan as a note document on the project
   await db.collection(`projects/${projectRef.id}/notes`).add({
     content: plan,
     author: "roadmap_generator",
     created_at: new Date().toISOString(),
   });
+  onPhase?.("saved", projectRef.id);
 
-  console.log(`\nSaved project: ${projectRef.id}`);
-  return { plan, thinking, evaluation, project_id: projectRef.id };
+  return {
+    project_id: projectRef.id,
+    plan,
+    thinking_preview:
+      thinking.slice(0, 2000) + (thinking.length > 2000 ? "..." : ""),
+    attempts,
+    passed: evaluation?.passed ?? false,
+    evaluation_summary: evaluation
+      ? Object.fromEntries(
+          Object.entries(evaluation.criteria).map(([k, v]) => [k, v.score]),
+        )
+      : {},
+  };
 }
+
+export const generateRoadmapTool: Anthropic.Tool = {
+  name: "generate_roadmap",
+  description:
+    "Produce a multi-week project roadmap for a new initiative. Uses extended thinking " +
+    "to reason through phasing, dependencies, and risks, then runs the draft through a " +
+    "rigorous evaluator and revises until it passes quality checks (or hits " +
+    "max_iterations). Saves the roadmap as a projects/{id} document with the full plan " +
+    "attached as a note. Use this when the user asks for a project plan, multi-week " +
+    "roadmap, launch plan, or MVP schedule — NOT for a 1–2 week sprint (use plan_sprint " +
+    "for that). Takes a natural-language brief as input; does not read the existing " +
+    "backlog.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      brief: {
+        type: "string",
+        description:
+          "The project brief: scope, team, constraints, launch target. Keep it dense — " +
+          "every fact informs a planning decision. Multi-line is fine.",
+      },
+      max_iterations: {
+        type: "number",
+        description:
+          "Maximum revision attempts before returning (default 3). The loop stops early " +
+          "if a revision passes all criteria.",
+      },
+    },
+    required: ["brief"],
+  },
+};
+```
+
+Three design calls worth naming:
+
+- `createRoadmap` takes a structured input (`{ brief, max_iterations? }`) so the dispatcher can forward the agent's tool input unchanged — same shape as every other tool handler.
+- `onPhase` fires at every interesting boundary: `attempt_start`, `generated`, `evaluated`, `saving`, `saved`. The batch demo prints all of them; the REPL prints them as a live heartbeat so the user doesn't stare at a dead prompt while 3+ extended-thinking calls run.
+- The tool returns `thinking_preview` (first 2000 chars) rather than the full thinking. Full thinking can be 5–10k chars and goes back into the model's next turn as tool-result content — the preview keeps context usage sane while still letting the agent reference Claude's reasoning if the user asks.
+
+### Step 4: The batch demo — `main.test.ts`
+
+Same brief and direct invocation as before, now calling into `roadmap.ts` and subscribing to phase events to reproduce the attempt-by-attempt log.
+
+```typescript
+// project-6/main.test.ts
+import { createRoadmap } from "./roadmap";
 
 async function main() {
   const brief = `
@@ -3042,21 +3142,213 @@ Constraints:
 - Must ship to App Store and Play Store simultaneously
   `.trim();
 
-  const { plan, thinking } = await createRoadmap(brief);
+  console.log("=".repeat(50));
+  console.log("GENERATING ROADMAP");
+  console.log("=".repeat(50));
 
+  const result = await createRoadmap(
+    { brief },
+    {
+      onPhase: (phase, detail) => {
+        switch (phase) {
+          case "attempt_start":
+            console.log(`\n--- Attempt ${detail} ---`);
+            break;
+          case "generated":
+            console.log(detail);
+            break;
+          case "evaluated":
+            console.log(`Evaluation: ${detail}`);
+            break;
+          case "saving":
+            console.log("\nSaving roadmap...");
+            break;
+          case "saved":
+            console.log(`Saved project: ${detail}`);
+            break;
+        }
+      },
+    },
+  );
+
+  console.log(
+    `\nPlan ${result.passed ? "PASSED" : "FAILED"} after ${result.attempts} attempt(s).`,
+  );
   console.log("\n" + "=".repeat(50));
   console.log("FINAL ROADMAP");
   console.log("=".repeat(50));
-  console.log(plan);
+  console.log(result.plan);
 
   console.log("\n" + "=".repeat(50));
   console.log("CLAUDE'S REASONING (preview)");
   console.log("=".repeat(50));
-  console.log(thinking.slice(0, 2000) + (thinking.length > 2000 ? "..." : ""));
+  console.log(result.thinking_preview);
 }
 
 main();
 ```
+
+### Step 5: Compose roadmap generation into the unified REPL — `main.ts`
+
+The batch demo proves the evaluator-optimizer loop works. Now fold it into the same REPL shape Projects 2–5 already established. Project 6 just adds one more tool — `generate_roadmap` — to the same agent, alongside everything composed so far.
+
+```typescript
+// project-6/main.ts
+import { createInterface } from "readline/promises";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
+import { importTasksFromImage } from "../project-3/extract";
+import { importTasksFromImageTool } from "../project-3/tools";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "../project-4/memory";
+import { planSprint, planSprintTool } from "../project-5/planner";
+import { createRoadmap, generateRoadmapTool } from "./roadmap";
+
+const tools = [
+  ...taskTools,
+  importTasksFromImageTool,
+  ...memoryTools,
+  planSprintTool,
+  generateRoadmapTool,
+];
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Task IDs are case-sensitive hex strings
+  and the underlying filesystem may silently treat mismatched case as the same file,
+  corrupting data. Always resolve the real ID first via get_task (by title) or list_tasks
+  before calling update_task, delete_task, or add_note_to_task. Only pass IDs returned
+  by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence — what the task is about, not how to do it.
+- Format notes as short skimmable lines with hyphen bullets ("- "). Never use markdown
+  headers (#) or bold/italic syntax — those render as literal characters.
+
+IMAGES:
+- If the user references a local image (photo, screenshot, whiteboard artifact, anything
+  ending in .png/.jpg/.jpeg/.gif/.webp), use import_tasks_from_image with that path.
+- Images are expected to live in ./images/. Pass just the filename — the handler looks
+  it up in ./images/ and fuzzy-matches close spellings. If the tool returns \`candidates\`
+  with no \`imported\` list, relay the list to the user and ask which one they meant.
+
+MEMORY (cross-session context):
+- On the FIRST turn of each run (when history is empty), call memory_read with no key to
+  see what you already know about this user's team, conventions, and preferences.
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
+- When the user corrects you, use memory_update to merge only the changed fields.
+- DO NOT store task data in memory. Tasks live in the tasks collection.
+- Reference memories naturally.
+
+PLANNING — sprints vs. roadmaps:
+- plan_sprint is for SHORT cycles (1–3 weeks) that allocate existing backlog work to
+  existing team members. It reads tasks + team from the store itself; DO NOT paste that
+  data in. Use when the user says "sprint", "next cycle", "this week", "next two weeks".
+- generate_roadmap is for MULTI-WEEK project plans built from a brief (new initiative,
+  MVP, launch). It does NOT read the backlog; it takes scope, team, and constraints as
+  natural language and produces a phased plan with milestones, critical path, and risks,
+  running through an evaluator-optimizer loop until it passes quality checks. The plan
+  is saved as a projects/{id} document. Use when the user says "roadmap", "project plan",
+  "MVP plan", "launch plan", "8-week plan", or describes a fresh initiative.
+- If the ask is ambiguous ("plan our next big thing"), ask for a time horizon before
+  picking the tool.
+- Both tools take longer than a normal tool call — preserve their output in your reply
+  instead of re-summarizing.`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+    import_tasks_from_image: importTasksFromImage,
+    memory_read: memoryRead,
+    memory_write: memoryWrite,
+    memory_update: memoryUpdate,
+    memory_delete: memoryDelete,
+    plan_sprint: (i: any) =>
+      planSprint(i, {
+        onPhase: (phase, detail) => {
+          const label = detail ? `${phase}: ${detail}` : phase;
+          console.log(`     [plan_sprint] ${label}`);
+        },
+      }),
+    generate_roadmap: (i: any) =>
+      createRoadmap(i, {
+        onPhase: (phase, detail) => {
+          const label = detail ? `${phase}: ${detail}` : phase;
+          console.log(`     [generate_roadmap] ${label}`);
+        },
+      }),
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const history: Anthropic.MessageParam[] = [];
+
+  console.log("PM Agent — projects 1+2+3+4+5+6 (type 'quit' to exit)\n");
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, history, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+The interesting design call is that `plan_sprint` and `generate_roadmap` both land in the `planning` category but solve genuinely different problems — short allocation vs. multi-week program design. The classifier can't tell them apart reliably, but it doesn't need to: both prompts compose the same `BASE_RULES` on top, and `BASE_RULES` tells the agent how to pick. The model chooses based on the words the user actually used ("sprint" vs. "roadmap", "next two weeks" vs. "8-week MVP"). When the ask is genuinely ambiguous, the rules tell it to ask for a time horizon first — which is a better UX than either tool silently guessing wrong.
 
 ### What to notice
 
@@ -3066,30 +3358,67 @@ main();
 4. `temperature` must default to 1.0 when extended thinking is enabled (API requirement)
 5. The evaluator uses the same model but with `temperature: 0` for deterministic grading
 6. The plan ends up saved as a `projects/{id}` document + a notes subcollection — real Firestore pattern
+7. Exposing the loop as a single `generate_roadmap` tool keeps the outer REPL simple: the agent sees one button, and behind it up to 6 model calls fire (3 generator × 3 evaluator, early-exit on pass) across extended-thinking and deterministic-grading modes
+8. `main.ts` now composes 1+2+3+4+5+6: Project 1 CRUD, Project 2 classifier, Project 3 image import, Project 4 memory, Project 5 sprint planning, Project 6 roadmap generation — same REPL, one more tool
 
 ### Run this right now
 
-Run `project-6/main.ts`. It takes an 8-week mobile MVP brief and generates a roadmap. Watch the log:
+Project 6 ships two entry points, like Projects 2–5.
+
+**1. Batch roadmap demo** — `npx ts-node project-6/main.test.ts`
+
+Takes the 8-week mobile MVP brief, runs the generator-evaluator loop, and prints the attempt-by-attempt log:
 
 ```
---- Attempt 1 ---
-Thinking: 3847 chars of reasoning
-Plan: 4102 chars
-Evaluation:
-  dependency_validity: PASS — ...
-  time_realism: FAIL — Week 5 gives Alice 48h of work
-  buffer: FAIL — no slack in weeks 6-7
-  ...
-Plan FAILED. Revising...
+--- Attempt 1/3 ---
+3847 chars thinking, 4102 chars plan
+Evaluation: 4/6 criteria passed, overall FAIL
 
---- Attempt 2 ---
-...
-Plan PASSED on attempt 2!
+--- Attempt 2/3 ---
+4203 chars thinking, 4891 chars plan
+Evaluation: 6/6 criteria passed, overall PASS
+
+Saving roadmap...
+Saved project: a1b2c3d4
+
+Plan PASSED after 2 attempt(s).
 ```
 
-The first attempt often fails — the evaluator catches something real. The second attempt addresses it. Scroll the "CLAUDE'S REASONING" dump at the bottom and you can see the actual step-by-step thinking: which phase comes first, why, what the critical path is.
+The first attempt often fails — the evaluator catches something real (one person with 48h in week 5, missing QA time before launch). The second attempt addresses it. Scroll the "CLAUDE'S REASONING (preview)" dump at the bottom and you can see the step-by-step thinking: which phase comes first, why, what the critical path is.
 
-**New vs. Project 5:** Project 5 coordinated three specialists in parallel for a single-shot plan. Now a generator and an evaluator run in a loop — the plan iterates against concrete criteria (time realism, buffer, testing coverage) until it passes. Extended thinking gives the generator space to reason; the evaluator gives it feedback. You watch a plan genuinely improve across attempts.
+**2. The unified PM agent** — `npx ts-node project-6/main.ts`
+
+Projects 1 + 2 + 3 + 4 + 5 + 6 in one REPL. Everything you had in Project 5, plus roadmap generation behind a tool. Try a sequence like:
+
+```
+You: I'm Alex, PM. Team is Alice (backend), Bob (iOS), Carol (Android), Dana (design), Eli (QA).
+  [routed -> general chat]
+  -> memory_write({"key":"team_members","content":{"members":[...]}})
+You: Generate a roadmap for an 8-week mobile MVP with auth, profiles, and real-time chat. Launch 2026-06-15.
+  [routed -> planning]
+  -> generate_roadmap({"brief":"..."})
+     [generate_roadmap] attempt_start: 1/3
+     [generate_roadmap] generated: 3847 chars thinking, 4102 chars plan
+     [generate_roadmap] evaluated: 4/6 criteria passed, overall FAIL
+     [generate_roadmap] attempt_start: 2/3
+     [generate_roadmap] generated: 4203 chars thinking, 4891 chars plan
+     [generate_roadmap] evaluated: 6/6 criteria passed, overall PASS
+     [generate_roadmap] saving
+     [generate_roadmap] saved: a1b2c3d4
+Bot: Roadmap passed on attempt 2 and is saved as project a1b2c3d4. Here's the plan...
+You: Now plan a 2-week sprint to cover the first two weeks of that roadmap
+  [routed -> planning]
+  -> plan_sprint({"request":"Plan a 2-week sprint for the first two weeks of the mobile MVP roadmap"})
+     [plan_sprint] orchestrator
+     ...
+Bot: Here's the sprint plan...
+```
+
+Turn 1 saves team context. Turn 2 calls `generate_roadmap` — multiple attempts, evaluator grading, saved as a project. Turn 3 calls `plan_sprint` against that same backlog + team context. The two planning tools compose: roadmap carves the 8-week plan into phases, sprint allocates the next two weeks against the team.
+
+The `[generate_roadmap] …` lines come from the same `onPhase` pattern `plan_sprint` uses. Without them a roadmap call looks frozen for ~60–120s (three or more extended-thinking generations at 4k budget each, plus evaluator passes). Surfacing phases turns dead time into progress.
+
+**New vs. Project 5:** Project 5 coordinated three specialists in parallel for a single-shot plan — generate once, synthesize, done. Now a generator and an evaluator run in a loop — the plan iterates against concrete criteria (time realism, buffer, testing coverage) until it passes. Extended thinking gives the generator space to reason; the evaluator gives it feedback. You watch a plan genuinely improve across attempts. And because both planning tools share the same composition pattern — wrap the multi-call loop in one function, expose one tool, stream phases via `onPhase` — the REPL doesn't grow any more complex when you add the second one.
 
 ### Stretch goals
 
