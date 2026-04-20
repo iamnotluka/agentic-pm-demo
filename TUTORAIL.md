@@ -3461,170 +3461,193 @@ export function countMessageTokens(messages: Anthropic.MessageParam[]): number {
 }
 ```
 
-### Step 2: The compacting session
+### Step 2: The compacting session — `session.ts`
+
+The core of Project 7 is a class that owns a `messages` array, watches its token count, and transparently compacts the old portion into a Haiku-generated summary when the conversation grows too long. To fit into the same REPL as Projects 1–6, the class is factored so its `messages` array can be handed to `runTurn` by reference — exactly the way Project 6's REPL passes `history`. The batch demo uses a tool-less `converse()` convenience method; the REPL uses `maybeCompact()` + `runTurn()` directly.
 
 ```typescript
 // project-7/session.ts
 import Anthropic from "@anthropic-ai/sdk";
-import { client, MODEL } from "../shared/client";
+import { randomUUID } from "crypto";
+import { client, HAIKU, MODEL } from "../shared/client";
 import { db } from "../shared/store";
-import { estimateTokens, countMessageTokens } from "./tokens";
+import { countMessageTokens } from "./tokens";
 
-interface SessionStats {
+export interface SessionStats {
   messages: number;
   tokens: number;
   compactions: number;
   hasSummary: boolean;
+  sessionId: string;
 }
 
-export class CompactingChat {
-  private messages: Anthropic.MessageParam[] = [];
-  private sessionSummary: string | null = null;
-  private totalTokens = 0;
-  private compactionCount = 0;
-  private summaryPromise: Promise<string> | null = null;
-  private sessionId: string;
-
-  constructor(
-    private systemPrompt: string,
-    private compactAt = 8000,
-    private summaryTrigger = 4000,
-  ) {
-    this.sessionId = `session-${Date.now()}`;
-  }
-
-  private async buildSummary(snapshot: Anthropic.MessageParam[]): Promise<string> {
-    const summaryPrompt: Anthropic.MessageParam = {
-      role: "user",
-      content: `Create a concise standup/PM conversation summary preserving:
+const SUMMARY_PROMPT = `You are summarizing a PM conversation for session continuity.
+Produce a concise briefing that preserves:
 1. Open blockers and who they affect
 2. Decisions made in this session
 3. Action items (who owns what)
-4. Team sentiment/concerns raised
+4. Team sentiment / concerns raised
 5. Current state: where we left off, what's pending
-6. Tasks or projects referenced (by title/ID)
+6. Tasks or projects referenced by title or ID
 
 This summary will replace the full conversation — don't lose critical details.
-Write as a structured briefing, not bullet points.`,
-    };
+Write as a structured briefing, not loose bullet points. Be terse.`;
 
-    const response = await client.messages.create({
-      model: "claude-haiku-4-5",
-      max_tokens: 1000,
-      system: "You are summarizing a PM conversation for session continuity.",
-      messages: [...snapshot, summaryPrompt],
-    });
+export class CompactingChat {
+  messages: Anthropic.MessageParam[] = [];
+  summary: string | null = null;
+  compactions = 0;
+  sessionId: string;
+  private compactAt: number;
+  private summaryTrigger: number;
+  private keepRecent: number;
+  private summaryPromise: Promise<string> | null = null;
 
-    const block = response.content[0];
-    return block.type === "text" ? block.text : "";
-  }
-
-  private triggerBackgroundSummary(): void {
-    if (this.summaryPromise) return;
-    const snapshot = [...this.messages];
-    this.summaryPromise = this.buildSummary(snapshot).then((summary) => {
-      this.sessionSummary = summary;
-      return summary;
-    });
-  }
-
-  private async compact(): Promise<void> {
-    if (this.summaryPromise) {
-      console.log("  [Waiting for background summary...]");
-      await this.summaryPromise;
-    }
-    if (!this.sessionSummary) {
-      console.log("  [Building summary on the fly...]");
-      this.sessionSummary = await this.buildSummary(this.messages);
-    }
-
-    const recent =
-      this.messages.length > 4 ? this.messages.slice(-4) : this.messages.slice(-2);
-    const oldCount = this.messages.length;
-
-    this.messages = [
-      {
-        role: "user",
-        content: `[Session continued. Previous context: ${this.sessionSummary}]`,
-      },
-      {
-        role: "assistant",
-        content:
-          "I have the context from our earlier conversation. Let me continue from where we left off.",
-      },
-      ...recent,
-    ];
-
-    this.compactionCount++;
-    this.totalTokens = countMessageTokens(this.messages);
-    this.summaryPromise = null;
-
-    await db.collection("sessions").doc(this.sessionId).set({
-      summary: this.sessionSummary,
-      compactions: this.compactionCount,
-      updated_at: new Date().toISOString(),
-    });
-
-    console.log(
-      `  [Compacted: ${oldCount} msgs -> ${this.messages.length} msgs, ~${this.totalTokens} tokens]`,
-    );
-  }
-
-  async chat(userMessage: string): Promise<string> {
-    const estimated = this.totalTokens + estimateTokens(userMessage);
-    if (estimated >= this.compactAt) {
-      console.log("  [Context limit approaching, compacting...]");
-      await this.compact();
-    }
-
-    this.messages.push({ role: "user", content: userMessage });
-
-    const response = await client.messages.create({
-      model: MODEL,
-      max_tokens: 1024,
-      system: this.systemPrompt,
-      messages: this.messages,
-    });
-
-    const block = response.content[0];
-    const assistantText = block.type === "text" ? block.text : "";
-    this.messages.push({ role: "assistant", content: assistantText });
-
-    this.totalTokens = response.usage.input_tokens + response.usage.output_tokens;
-
-    if (this.totalTokens >= this.summaryTrigger && !this.sessionSummary) {
-      console.log("  [Triggering background summary...]");
-      this.triggerBackgroundSummary();
-    }
-
-    return assistantText;
+  constructor(
+    opts: {
+      compactAt?: number;
+      summaryTrigger?: number;
+      keepRecent?: number;
+      sessionId?: string;
+    } = {},
+  ) {
+    this.sessionId = opts.sessionId ?? randomUUID().slice(0, 8);
+    this.compactAt = opts.compactAt ?? 16000;
+    this.summaryTrigger = opts.summaryTrigger ?? Math.floor(this.compactAt / 2);
+    this.keepRecent = opts.keepRecent ?? 4;
   }
 
   stats(): SessionStats {
     return {
       messages: this.messages.length,
-      tokens: this.totalTokens,
-      compactions: this.compactionCount,
-      hasSummary: this.sessionSummary !== null,
+      tokens: countMessageTokens(this.messages),
+      compactions: this.compactions,
+      hasSummary: this.summary !== null,
+      sessionId: this.sessionId,
     };
+  }
+
+  private async buildSummary(snapshot: Anthropic.MessageParam[]): Promise<string> {
+    const transcript = snapshot
+      .map((m) => {
+        const c =
+          typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+        return `${m.role.toUpperCase()}: ${c}`;
+      })
+      .join("\n\n");
+    const merged = this.summary
+      ? `Previous summary:\n${this.summary}\n\nNew transcript to fold in:\n${transcript}`
+      : transcript;
+
+    const res = await client.messages.create({
+      model: HAIKU,
+      max_tokens: 800,
+      system: SUMMARY_PROMPT,
+      messages: [{ role: "user", content: merged }],
+    });
+    const block = res.content[0];
+    return block.type === "text" ? block.text : "";
+  }
+
+  // Kick off the summary early, in the background, so by the time we hit the
+  // compaction threshold the summary is already (or nearly) ready.
+  triggerBackgroundSummary(): void {
+    if (this.summaryPromise) return;
+    const snapshot = [...this.messages];
+    this.summaryPromise = this.buildSummary(snapshot).then((s) => {
+      this.summary = s;
+      return s;
+    });
+  }
+
+  async maybeCompact(): Promise<boolean> {
+    const tokens = countMessageTokens(this.messages);
+
+    // Early warning: start the summary in the background, but don't compact yet.
+    if (tokens >= this.summaryTrigger && tokens < this.compactAt) {
+      this.triggerBackgroundSummary();
+      return false;
+    }
+
+    if (tokens < this.compactAt) return false;
+
+    // At the compaction threshold: wait for the in-flight summary, or build now.
+    if (this.summaryPromise) {
+      await this.summaryPromise;
+    } else {
+      this.summary = await this.buildSummary(this.messages);
+    }
+
+    const recent = this.messages.slice(-this.keepRecent);
+    this.messages = [
+      {
+        role: "user",
+        content: `[Session continued. Prior context summary:\n${this.summary}]`,
+      },
+      {
+        role: "assistant",
+        content:
+          "I have the context from earlier. Continuing from where we left off.",
+      },
+      ...recent,
+    ];
+    this.compactions += 1;
+    this.summaryPromise = null;
+    await this.save();
+    return true;
+  }
+
+  async save(): Promise<void> {
+    await db.collection("sessions").doc(this.sessionId).set({
+      summary: this.summary,
+      compactions: this.compactions,
+      message_count: this.messages.length,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  // Batch-demo convenience: one tool-less Claude turn against this session's messages.
+  // The REPL (main.ts) does NOT use this — it calls maybeCompact() + runTurn() directly.
+  async converse(userMessage: string, system: string): Promise<string> {
+    await this.maybeCompact();
+    this.messages.push({ role: "user", content: userMessage });
+    const res = await client.messages.create({
+      model: MODEL,
+      max_tokens: 1024,
+      system,
+      messages: this.messages,
+    });
+    const block = res.content[0];
+    const assistantText = block.type === "text" ? block.text : "";
+    this.messages.push({ role: "assistant", content: assistantText });
+    return assistantText;
   }
 }
 ```
 
-### Step 3: Test with a long standup conversation
+Three design calls worth naming:
+
+- `messages` is public. The REPL will hand it straight to `runTurn`, which mutates it by reference — same contract Project 2 through Project 6 use with their local `history` array. Hiding it would force a separate "sync" step and break the invariant.
+- `CompactingChat` does **not** own the system prompt, tool list, or dispatcher. Project 2's classifier swaps the system prompt per turn, so making the session class own it would break routing. The class is purely a messages-and-summary manager.
+- Background summary is still here (via `triggerBackgroundSummary`), but it's optional. `maybeCompact()` automatically kicks it off at `summaryTrigger` and awaits it at `compactAt`. If the REPL never hits the trigger, the class silently does nothing.
+
+### Step 3: The batch demo — `main.test.ts`
+
+Preserves the original pedagogy: an 18-turn rolling standup with no tools, low thresholds so compaction reliably fires. Calls `chat.converse()` instead of a monolithic `chat.chat()` — same behavior, cleaner factoring for the REPL to share.
 
 ```typescript
-// project-7/main.ts
+// project-7/main.test.ts
 import { CompactingChat } from "./session";
 
+const SYSTEM = `You are a PM assistant running a rolling standup conversation. The user is the PM of a team building Project Phoenix (mobile app MVP). Remember details shared in this session and reference them naturally. Be concise, direct, and supportive.`;
+
 async function main() {
-  const pm = new CompactingChat(
-    `You are a PM assistant running a rolling standup conversation. The user is the PM of a team
-building Project Phoenix (mobile app MVP). Remember details shared in this session and
-reference them naturally. Be concise, direct, and supportive.`,
-    6000,
-    3000,
-  );
+  const pm = new CompactingChat({
+    compactAt: 6000,
+    summaryTrigger: 3000,
+    keepRecent: 4,
+  });
+  console.log(`Session: ${pm.sessionId}\n`);
 
   const conversation = [
     "Morning. Starting standup. Team of 3: Alice (backend), Bob (iOS), Carol (design/QA).",
@@ -3649,7 +3672,13 @@ reference them naturally. Be concise, direct, and supportive.`,
 
   for (const msg of conversation) {
     console.log(`\nYou: ${msg}`);
-    const reply = await pm.chat(msg);
+    const before = pm.compactions;
+    const reply = await pm.converse(msg, SYSTEM);
+    if (pm.compactions > before) {
+      console.log(
+        `  [compacted: summary saved, ${pm.messages.length} msgs kept]`,
+      );
+    }
     const preview = reply.length > 300 ? reply.slice(0, 300) + "..." : reply;
     console.log(`Bot: ${preview}`);
     console.log(`  Stats: ${JSON.stringify(pm.stats())}`);
@@ -3659,35 +3688,233 @@ reference them naturally. Be concise, direct, and supportive.`,
 main();
 ```
 
+### Step 4: Compose compaction into the unified REPL — `main.ts`
+
+The batch demo proves compaction works on a tool-less conversation. Now fold it into the same REPL shape Projects 2–6 established. Project 7 is the first project that adds **infrastructure** rather than a new capability: no new tools, no new BASE_RULES section. The only code difference from Project 6's REPL is that `history` becomes `chat.messages`, and we call `await chat.maybeCompact()` before each turn plus `await chat.save()` after.
+
+```typescript
+// project-7/main.ts
+import { createInterface } from "readline/promises";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
+import { importTasksFromImage } from "../project-3/extract";
+import { importTasksFromImageTool } from "../project-3/tools";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "../project-4/memory";
+import { planSprint, planSprintTool } from "../project-5/planner";
+import { createRoadmap, generateRoadmapTool } from "../project-6/roadmap";
+import { CompactingChat } from "./session";
+
+const tools = [
+  ...taskTools,
+  importTasksFromImageTool,
+  ...memoryTools,
+  planSprintTool,
+  generateRoadmapTool,
+];
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Task IDs are case-sensitive hex strings
+  and the underlying filesystem may silently treat mismatched case as the same file,
+  corrupting data. Always resolve the real ID first via get_task (by title) or list_tasks
+  before calling update_task, delete_task, or add_note_to_task. Only pass IDs returned
+  by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence — what the task is about, not how to do it.
+- Format notes as short skimmable lines with hyphen bullets ("- "). Never use markdown
+  headers (#) or bold/italic syntax — those render as literal characters.
+
+IMAGES:
+- If the user references a local image (photo, screenshot, whiteboard artifact, anything
+  ending in .png/.jpg/.jpeg/.gif/.webp), use import_tasks_from_image with that path.
+- Images are expected to live in ./images/. Pass just the filename — the handler looks
+  it up in ./images/ and fuzzy-matches close spellings. If the tool returns \`candidates\`
+  with no \`imported\` list, relay the list to the user and ask which one they meant.
+
+MEMORY (cross-session context):
+- On the FIRST turn of each run (when history is empty), call memory_read with no key to
+  see what you already know about this user's team, conventions, and preferences.
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
+- When the user corrects you, use memory_update to merge only the changed fields.
+- DO NOT store task data in memory. Tasks live in the tasks collection.
+- Reference memories naturally.
+
+PLANNING — sprints vs. roadmaps:
+- plan_sprint is for SHORT cycles (1–3 weeks) that allocate existing backlog work to
+  existing team members. It reads tasks + team from the store itself; DO NOT paste that
+  data in. Use when the user says "sprint", "next cycle", "this week", "next two weeks".
+- generate_roadmap is for MULTI-WEEK project plans built from a brief (new initiative,
+  MVP, launch). It does NOT read the backlog; it takes scope, team, and constraints as
+  natural language and produces a phased plan with milestones, critical path, and risks,
+  running through an evaluator-optimizer loop until it passes quality checks. The plan
+  is saved as a projects/{id} document. Use when the user says "roadmap", "project plan",
+  "MVP plan", "launch plan", "8-week plan", or describes a fresh initiative.
+- If the ask is ambiguous ("plan our next big thing"), ask for a time horizon before
+  picking the tool.
+- Both tools take longer than a normal tool call — preserve their output in your reply
+  instead of re-summarizing.`;
+
+const dispatcher: ToolDispatcher = async (name, input) => {
+  const handlers: Record<string, (i: any) => Promise<unknown>> = {
+    create_task: createTask,
+    get_task: getTask,
+    update_task: updateTask,
+    delete_task: deleteTask,
+    list_tasks: listTasks,
+    add_note_to_task: addNoteToTask,
+    import_tasks_from_image: importTasksFromImage,
+    memory_read: memoryRead,
+    memory_write: memoryWrite,
+    memory_update: memoryUpdate,
+    memory_delete: memoryDelete,
+    plan_sprint: (i: any) =>
+      planSprint(i, {
+        onPhase: (phase, detail) => {
+          const label = detail ? `${phase}: ${detail}` : phase;
+          console.log(`     [plan_sprint] ${label}`);
+        },
+      }),
+    generate_roadmap: (i: any) =>
+      createRoadmap(i, {
+        onPhase: (phase, detail) => {
+          const label = detail ? `${phase}: ${detail}` : phase;
+          console.log(`     [generate_roadmap] ${label}`);
+        },
+      }),
+  };
+  const handler = handlers[name];
+  if (!handler) throw new Error(`Unknown tool: ${name}`);
+  return handler(input);
+};
+
+function buildSystem(category: string): string {
+  const specialist =
+    SPECIALIST_PROMPTS[category.toLowerCase()] ??
+    SPECIALIST_PROMPTS["general chat"];
+  return `${specialist}\n\n${BASE_RULES}`;
+}
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const chat = new CompactingChat();
+
+  console.log(
+    `PM Agent — projects 1+2+3+4+5+6+7 (session: ${chat.sessionId}, type 'quit' to exit)\n`,
+  );
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    const compacted = await chat.maybeCompact();
+    if (compacted) {
+      console.log(
+        `  [compacted: ${chat.messages.length} msgs kept, summary saved]`,
+      );
+    }
+
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    const reply = await runTurn(input, chat.messages, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    await chat.save();
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+The interesting design call is that `CompactingChat` and `runTurn` divide labor cleanly: the session class owns the `messages` array, the summary, and the session-level persistence; `runTurn` owns the tool loop and the per-turn API call. Both mutate the same array — `runTurn` pushes user/tool/assistant blocks during a turn, `maybeCompact` rewrites the head of the array between turns. No hooks, no middleware, no new abstractions — the extension point was already there in the form of "pass messages by reference."
+
 ### What to notice
 
-1. The background summary is built asynchronously (Promise) while the conversation continues — no blocking
-2. When compaction triggers, the last 4 messages are preserved — the PM doesn't lose the current thread
-3. After compaction, the bot still remembers team names, blockers, decisions — because they're in the summary
+1. The background summary is built asynchronously while the conversation continues — no blocking
+2. When compaction triggers, the last `keepRecent` messages are preserved — the PM doesn't lose the current thread
+3. After compaction, the bot still remembers team names, blockers, decisions — they live in the summary
 4. Haiku for summaries is ~10x cheaper than Sonnet — right tool for the job
-5. Session summaries get saved to `data/sessions/` — a "resume" workflow could load an old one and continue
-6. The prompt for the summary is PM-specific: "blockers, decisions, action items, team sentiment" — better than generic
+5. Session summaries get saved to `data/sessions/` — a future "resume" workflow could load an old one and continue
+6. The summary prompt is PM-specific: "blockers, decisions, action items, team sentiment" — better than generic
+7. `main.ts` now composes 1+2+3+4+5+6+7: CRUD, classifier, image import, memory, sprint planning, roadmap generation, plus session-aware compaction. No new tool surface — just a durable conversation.
 
 ### Run this right now
 
-Run `project-7/main.ts`. It walks through an 18-turn rolling standup. Watch the `Stats:` line after each exchange — token count grows, and around turn 6-8 you'll see:
+Project 7 ships two entry points, like Projects 2–6.
+
+**1. Compaction batch demo** — `npx ts-node project-7/main.test.ts`
+
+Walks through an 18-turn rolling standup with no tools. Watch the `Stats:` line after each exchange — token count grows, and somewhere around turn 6–8 you'll see a background summary fire and then the compaction line:
 
 ```
-  [Triggering background summary...]
+  [compacted: summary saved, 6 msgs kept]
+  Stats: {"messages":6,"tokens":1800,"compactions":1,"hasSummary":true,"sessionId":"a1b2c3d4"}
 ```
 
-The summary is building in the background while the conversation continues. A few turns later:
+The message count drops sharply. But when you ask at turn 15 "what's my plan for tomorrow?", the bot still references Alice's OAuth work, Bob's keyboard fix, Carol's accessibility pivot — from the compacted summary.
+
+Open `data/sessions/` — each compaction updated a session document with the rolling summary, compaction count, and updated-at stamp.
+
+**2. The unified PM agent** — `npx ts-node project-7/main.ts`
+
+Projects 1 + 2 + 3 + 4 + 5 + 6 + 7 in one REPL. Everything you had in Project 6, plus compaction that keeps the session going past the context window and session persistence on every turn. The startup banner prints the session ID so you can find it on disk. Try a long conversation that mixes tool use and chatter:
 
 ```
-  [Context limit approaching, compacting...]
-  [Compacted: 16 msgs -> 6 msgs, ~1800 tokens]
+PM Agent — projects 1+2+3+4+5+6+7 (session: a1b2c3d4, type 'quit' to exit)
+
+You: I'm Alex, PM of Project Phoenix. Alice (backend), Bob (iOS), Carol (design).
+  [routed -> general chat]
+  -> memory_write({"key":"team_members",...})
+You: Add critical tasks for OAuth callback, iOS login screen, and onboarding mockups
+  [routed -> task creation]
+  -> create_task({...}) x3
+You: Generate a roadmap for the 8-week MVP...
+  [routed -> planning]
+  -> generate_roadmap({"brief":"..."})
+     [generate_roadmap] attempt_start: 1/3
+     ...
+... 20 more turns of status updates, notes, and blockers ...
+  [compacted: 5 msgs kept, summary saved]
+You: What's the plan for tomorrow?
+  [routed -> planning]
+Bot: Based on what we discussed: finish OAuth with Alice, unblock Bob's keyboard issue...
 ```
 
-The message count drops sharply, but when you ask at turn 15 "what's my plan for tomorrow?", the bot still references Alice's OAuth work, Bob's keyboard fix, Carol's accessibility pivot — all from the compacted summary.
+The compaction line appears silently between turns; the next response still draws on team names and decisions from 20 turns ago because the Haiku-generated summary replaced the bulk of the history without losing the important facts.
 
-Open `data/sessions/` — each compaction wrote a summary document you could reload to resume the conversation on another day.
-
-**New vs. Project 6:** Project 6 ran a bounded generator-evaluator loop (3 attempts max). Project 7 is unbounded — the conversation can keep going past any token limit. That changes what the assistant can do: a single rolling conversation across a whole day of standups, decisions, and blockers, without hitting a wall.
+**New vs. Project 6:** Projects 1–6 all added new *capability* — a tool the agent could call. Project 7 is the first project that adds *infrastructure*. The agent's tool surface didn't grow; it just gained the ability to sustain a long conversation without falling off the context cliff. The composition pattern makes this easy because `runTurn` already mutates `history` by reference — swap the local `history` for `chat.messages` and you've wired in compaction without touching tool-loop internals.
 
 ### Stretch goals
 
