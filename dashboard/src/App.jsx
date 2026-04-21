@@ -1,18 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import Markdown from "./Markdown.jsx";
+import ChatPanel from "./chat/ChatPanel.jsx";
 
 const WS_URL = "ws://localhost:3737";
 const IMPLICIT = Symbol("implicit");
-
-function Markdown({ children, className }) {
-  if (typeof children !== "string" || !children.trim()) return null;
-  return (
-    <div className={`md ${className ?? ""}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>
-    </div>
-  );
-}
+const DESKTOP_QUERY = "(min-width: 1100px)";
 
 function splitPath(filePath) {
   const withoutExt = filePath.replace(/\.json$/, "");
@@ -498,7 +490,21 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [pulse, setPulse] = useState(false);
   const [tab, setTab] = useState(null);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia(DESKTOP_QUERY).matches
+      : true,
+  );
+  const [chatOpen, setChatOpen] = useState(false);
   const pulseTimer = useRef(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia(DESKTOP_QUERY);
+    const handler = (ev) => setIsDesktop(ev.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
 
   useEffect(() => {
     let ws;
@@ -573,49 +579,73 @@ export default function App() {
 
   const activeTab = visibleTabs.find((t) => t.id === tab) ?? visibleTabs[0];
 
+  const chatVisible = isDesktop || chatOpen;
+
   return (
-    <div className="app">
-      <header>
-        <h1>PM Dashboard</h1>
-        <span className={`live ${connected ? "on" : "off"} ${pulse ? "pulse" : ""}`}>
-          ● {connected ? "live" : "disconnected"}
-        </span>
-        <span className="count">{docCount} docs</span>
-      </header>
-      {visibleTabs.length === 0 ? (
-        <p className="empty">
-          No data yet. Waiting for writes to <code>../data/</code>.
-        </p>
-      ) : (
-        <>
-          <nav className="tab-bar">
-            {visibleTabs.map((t) => (
-              <button
-                key={t.id}
-                className={`tab ${activeTab?.id === t.id ? "active" : ""}`}
-                onClick={() => setTab(t.id)}
-              >
-                {t.label}
-                <span className="tab-badge">{countFor(t.colls)}</span>
-              </button>
-            ))}
-          </nav>
-          <div className="tab-panel">
-            {activeTab?.id === "tasks" && (
-              <TasksCollection collections={collections} />
-            )}
-            {activeTab?.id === "roadmaps" && (
-              <ProjectsCollection collections={collections} />
-            )}
-            {activeTab?.id === "memory" && (
-              <MemoryCollection collections={collections} colls={activeTab.colls} />
-            )}
-            {activeTab?.id === "other" &&
-              activeTab.colls.map((c) => (
-                <Collection key={c} path={c} collections={collections} />
+    <div className={`app-shell ${chatVisible ? "chat-visible" : ""}`}>
+      <main className="app">
+        <header>
+          <h1>PM Dashboard</h1>
+          <span className={`live ${connected ? "on" : "off"} ${pulse ? "pulse" : ""}`}>
+            ● {connected ? "live" : "disconnected"}
+          </span>
+          <span className="count">{docCount} docs</span>
+          {!isDesktop && (
+            <button
+              className="hamburger"
+              onClick={() => setChatOpen((o) => !o)}
+              aria-label={chatOpen ? "Close chat" : "Open chat"}
+              type="button"
+            >
+              <span className="hamburger-icon">{chatOpen ? "×" : "☰"}</span>
+            </button>
+          )}
+        </header>
+        {visibleTabs.length === 0 ? (
+          <p className="empty">
+            No data yet. Waiting for writes to <code>../data/</code>.
+          </p>
+        ) : (
+          <>
+            <nav className="tab-bar">
+              {visibleTabs.map((t) => (
+                <button
+                  key={t.id}
+                  className={`tab ${activeTab?.id === t.id ? "active" : ""}`}
+                  onClick={() => setTab(t.id)}
+                >
+                  {t.label}
+                  <span className="tab-badge">{countFor(t.colls)}</span>
+                </button>
               ))}
-          </div>
-        </>
+            </nav>
+            <div className="tab-panel">
+              {activeTab?.id === "tasks" && (
+                <TasksCollection collections={collections} />
+              )}
+              {activeTab?.id === "roadmaps" && (
+                <ProjectsCollection collections={collections} />
+              )}
+              {activeTab?.id === "memory" && (
+                <MemoryCollection collections={collections} colls={activeTab.colls} />
+              )}
+              {activeTab?.id === "other" &&
+                activeTab.colls.map((c) => (
+                  <Collection key={c} path={c} collections={collections} />
+                ))}
+            </div>
+          </>
+        )}
+      </main>
+      <aside className={`chat-aside ${chatVisible ? "open" : ""}`}>
+        <ChatPanel onClose={isDesktop ? null : () => setChatOpen(false)} />
+      </aside>
+      {!isDesktop && chatOpen && (
+        <div
+          className="chat-backdrop"
+          onClick={() => setChatOpen(false)}
+          aria-hidden="true"
+        />
       )}
     </div>
   );

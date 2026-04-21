@@ -4,8 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n server,client -c blue,green \"node server.js\" \"vite\"",
+    "dev": "concurrently -n watcher,chat,client -c blue,magenta,green \"node server.js\" \"cd .. && npx ts-node project-8/chat-server.ts\" \"vite\"",
     "server": "node server.js",
+    "chat": "cd .. && npx ts-node project-8/chat-server.ts",
     "client": "vite",
     "build": "vite build",
     "preview": "vite preview"
@@ -18,6 +19,8 @@
     "ws": "^8.16.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^4.3.1",
     "concurrently": "^8.2.2",
     "react": "^18.3.1",

@@ -421,7 +421,7 @@ shared/
   orchestrator.ts                       ← added in Project 5
   roadmap-generator.ts                  ← added in Project 6
   compacting-chat.ts                    ← added in Project 7
-  task-queue.ts, workers.ts, agent.ts   ← added in Project 8
+  task-queue.ts, workers.ts, notifier.ts, agent.ts   ← added in Project 8
 ```
 
 Each project opens with a **"What's new and what's reused"** callout so you always know which parts of `shared/` you're building vs. leveraging. Project 8's `main.ts` is pure wiring: it imports from every previous project's shared module and composes them into the full app.
@@ -3928,7 +3928,7 @@ The compaction line appears silently between turns; the next response still draw
 ## Project 8: The Async PM Assistant (Fire-and-Forget Sub-agents)
 
 **Pattern:** Your PM assistant's core architecture
-**What you learn:** Agent responds instantly, schedules background work, user sees results on next turn
+**What you learn:** Agent responds instantly, schedules background work, pushes a notification the moment a worker finishes, user sees results on next turn
 **Time:** 5-6 hours
 
 ### The idea
@@ -3938,9 +3938,10 @@ In Projects 1-7, every API call blocks — the user waits while Claude thinks, c
 1. User says "Log that we moved auth to next sprint and marked the API rework as done"
 2. Agent **immediately** responds: "On it — applying those updates now"
 3. **In the background**, a worker parses the statement, updates each task doc, recomputes sprint metrics
-4. On the **next message**, the agent reads the completed results from Firestore and references them
+4. When the worker finishes, a short notification — "Applied 2 task updates — review?" — is pushed to the user right away, so they don't have to type something first to learn that it's done
+5. On the **next message**, the agent reads the completed results from Firestore and references them
 
-The main agent never waits for workers. Workers are fire-and-forget — they write results to documents, and the main agent picks them up whenever.
+The main agent never waits for workers. Workers are fire-and-forget — they write results to documents, push a heads-up to the user, and the main agent picks the structured result up whenever.
 
 This is the architecture pattern that ties everything together — it IS the real PM assistant.
 
@@ -3952,7 +3953,7 @@ import { db } from "../shared/store";
 
 export interface QueuedTask {
   id?: string;
-  type: "extract_tasks" | "sprint_reorg" | "progress_report";
+  type: "extract_tasks" | "sprint_reorg" | "progress_report" | "generate_roadmap";
   status: "pending" | "running" | "done" | "failed" | "consumed";
   input: Record<string, unknown>;
   result?: Record<string, unknown>;
@@ -4027,7 +4028,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import { client } from "../shared/client";
 import { db } from "../shared/store";
 import type { Task } from "../shared/types";
-import { claim, complete, fail, QueuedTask } from "./task-queue";
+import { claim, complete, fail, markConsumed, QueuedTask } from "./task-queue";
+import { createRoadmap } from "../project-6/roadmap";
+import { notify } from "./notifier";
 
 // --- Worker: Extract tasks from natural language ---
 
@@ -4065,7 +4068,7 @@ const extractTool: Anthropic.Tool = {
   },
 };
 
-async function runExtractTasks(task: QueuedTask): Promise<void> {
+async function runExtractTasks(task: QueuedTask): Promise<string> {
   const text = task.input.text as string;
 
   // Haiku parses the natural language into structured operations
@@ -4151,11 +4154,13 @@ async function runExtractTasks(task: QueuedTask): Promise<void> {
     operations_applied: applied.length,
     summary: applied,
   });
+
+  return `Applied ${applied.length} task update${applied.length === 1 ? "" : "s"} — review?`;
 }
 
 // --- Worker: Progress report ---
 
-async function runProgressReport(task: QueuedTask): Promise<void> {
+async function runProgressReport(task: QueuedTask): Promise<string> {
   const all = await db.collection<Task>("tasks").get();
   const tasksList = all.docs.map((d) => d.data()!);
 
@@ -4183,6 +4188,8 @@ async function runProgressReport(task: QueuedTask): Promise<void> {
     due_soon_titles: dueSoon.map((t) => t.title),
     generated_at: new Date().toISOString(),
   });
+
+  return `Progress report ready — ${tasksList.length} tasks, ${overdue.length} overdue.`;
 }
 
 function addDays(isoDate: string, days: number): string {
@@ -4191,248 +4198,383 @@ function addDays(isoDate: string, days: number): string {
   return d.toISOString().split("T")[0];
 }
 
+// --- Worker: Roadmap generation (extended thinking + evaluator loop) ---
+
+async function runGenerateRoadmap(task: QueuedTask): Promise<string> {
+  const input = task.input as { brief: string; max_iterations?: number };
+
+  const result = await createRoadmap(input, {
+    onPhase: (phase, detail) => {
+      const label = detail ? `${phase}: ${detail}` : phase;
+      console.log(`     [roadmap worker] ${label}`);
+    },
+  });
+
+  await complete(task.id!, {
+    project_id: result.project_id,
+    attempts: result.attempts,
+    passed: result.passed,
+    evaluation_summary: result.evaluation_summary,
+    plan_preview: result.plan.slice(0, 500) + (result.plan.length > 500 ? "..." : ""),
+  });
+
+  const verdict = result.passed ? "passed" : `failed after ${result.attempts} attempts`;
+  return `Roadmap ready — ${verdict}. Saved as project ${result.project_id}.`;
+}
+
 // --- Worker dispatcher ---
 
-export async function processTask(taskId: string): Promise<void> {
-  const task = await claim(taskId);
-  if (!task) return;
-
+// Runs a claimed task to completion (or failure). Returns the notification
+// string on success, null on failure. Does NOT call notify — the caller
+// decides whether to notify or return the result synchronously.
+async function runClaimedTask(task: QueuedTask): Promise<string | null> {
   try {
+    let notification: string;
     switch (task.type) {
       case "extract_tasks":
-        await runExtractTasks(task);
+        notification = await runExtractTasks(task);
         break;
       case "progress_report":
-        await runProgressReport(task);
+        notification = await runProgressReport(task);
+        break;
+      case "generate_roadmap":
+        notification = await runGenerateRoadmap(task);
         break;
       default:
         throw new Error(`Unknown task type: ${task.type}`);
     }
-    console.log(`  [Worker] Task ${taskId} (${task.type}) completed`);
+    console.log(`  [Worker] Task ${task.id} (${task.type}) completed`);
+    return notification;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await fail(taskId, message);
-    console.log(`  [Worker] Task ${taskId} failed: ${message}`);
+    await fail(task.id!, message);
+    console.log(`  [Worker] Task ${task.id} failed: ${message}`);
+    return null;
   }
+}
+
+// Pure fire-and-forget: claim, run, notify on success. Used when the caller
+// never waits (roadmap generation — always slow).
+export async function processTask(taskId: string): Promise<void> {
+  const task = await claim(taskId);
+  if (!task) return;
+  const notification = await runClaimedTask(task);
+  if (notification) notify(task.user_id, notification);
+}
+
+// Race-with-deadline: claim and run; if the task finishes within `timeoutMs`,
+// return the notification string (marked consumed so it won't re-surface as a
+// [BACKGROUND RESULTS] line next turn, and no [notify] line fires — the caller
+// returns the result synchronously to Claude). If it times out, return null
+// and let the task finish in the background, notifying on completion.
+const TIMEOUT = Symbol("timeout");
+
+export async function processTaskWithDeadline(
+  taskId: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  const task = await claim(taskId);
+  if (!task) return null;
+
+  const workPromise = runClaimedTask(task);
+  const timeoutPromise = new Promise<typeof TIMEOUT>((r) =>
+    setTimeout(() => r(TIMEOUT), timeoutMs),
+  );
+  const winner = await Promise.race([workPromise, timeoutPromise]);
+
+  if (winner !== TIMEOUT) {
+    if (winner) await markConsumed(taskId);
+    return winner;
+  }
+
+  workPromise
+    .then((n) => {
+      if (n) notify(task.user_id, n);
+    })
+    .catch(() => {});
+  return null;
 }
 ```
 
-### Step 3: The main agent with fire-and-forget tools
+### Step 3: The notification layer — `notifier.ts`
+
+Fire-and-forget loses a key piece of UX without this: when a worker finishes, the user has no way to know until they type their next message. That's fine for an agent — `getPendingResults` will surface the result on the next turn — but it's bad for a human sitting at the terminal. The notifier is a tiny push channel — one line of output, the moment the work is done.
+
+```typescript
+// project-8/notifier.ts
+type Notifier = (userId: string, message: string) => void;
+
+const defaultNotifier: Notifier = (userId, message) => {
+  console.log(`  [notify → ${userId}] ${message}`);
+};
+
+let current: Notifier = defaultNotifier;
+
+export function setNotifier(fn: Notifier): void {
+  current = fn;
+}
+
+export function notify(userId: string, message: string): void {
+  current(userId, message);
+}
+```
+
+Two design calls worth naming:
+
+- **Single global callback, not an event emitter.** One subscriber per process is all the REPL needs. If the CLI later grows a web UI, swap the default for a WebSocket push and nothing else on the worker side changes.
+- **The notification text is the worker's business.** Each runner already knows what it did; that's why `runExtractTasks` / `runProgressReport` now return a `string`. `processTask` forwards that string to `notify(task.user_id, …)` on success. On failure, no notification — failure handling is still a stretch goal.
+
+### Step 4: Async-aware tool module — `agent.ts`
+
+The core of Project 8 is two things: **six new tools** that split into fire-and-forget schedules and synchronous reads, and a **between-turns hook** that surfaces completed background work to the agent as a `[BACKGROUND RESULTS]` prefix. To fit into the same REPL as Projects 1–7, factor both into exports that can be imported and composed — not a monolithic `chat()` function. The batch demo and the REPL both consume the exports; neither owns the tool-loop wiring.
 
 ```typescript
 // project-8/agent.ts
 import Anthropic from "@anthropic-ai/sdk";
-import { client, MODEL } from "../shared/client";
 import { db } from "../shared/store";
 import type { Task } from "../shared/types";
 import { enqueue, getCompleted, markConsumed } from "./task-queue";
-import { processTask } from "./workers";
+import { processTask, processTaskWithDeadline } from "./workers";
 
-const SYSTEM = `You are a project management assistant. You respond to the user FAST and never
-make them wait. You have two categories of tools:
+const RACE_DEADLINE_MS = 800;
 
-FAST READS (synchronous, use freely):
-- read_task_summary: read status counts and upcoming due dates
-- read_task_list: list tasks by status or assignee
-- read_team_roster: list team members
-
-BACKGROUND SCHEDULES (fire-and-forget — return instantly):
-- schedule_task_extraction: hand off natural-language instructions to a worker that will
-  parse and apply them. Use this for "log that we moved X to next sprint", "mark Y done",
-  bulk updates, or anything that's going to take parsing + multiple writes.
-- schedule_progress_report: queue a weekly/daily report generation.
-
-Behavior rules:
-- When the user describes work to log/update, call schedule_task_extraction IMMEDIATELY and
-  respond with something like "On it — applying those updates now."
-- When you see a [BACKGROUND RESULTS] prefix in a user message, the worker has finished.
-  Reference the specific changes naturally: "Updated the OAuth task to next sprint and
-  closed the API rework — nice work!"
-- For quick questions ("what's blocked?", "what's due today?"), use read_* tools directly.
-- Be warm, specific, concise. Never make the user wait for a tool loop when background is appropriate.`;
-
-const agentTools: Anthropic.Tool[] = [
-  {
-    name: "schedule_task_extraction",
-    description:
-      "Fire-and-forget. Queue a natural-language PM instruction for a background worker " +
-      "to parse and apply to the database. Returns immediately with a task ID.",
-    input_schema: {
-      type: "object" as const,
-      properties: {
-        text: { type: "string", description: "The user's natural-language instruction" },
-      },
-      required: ["text"],
-    },
-  },
-  {
-    name: "schedule_progress_report",
-    description: "Fire-and-forget. Queue a progress report generation.",
-    input_schema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
-  {
-    name: "read_task_summary",
-    description: "Read status counts and upcoming/overdue items. Fast.",
-    input_schema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
-  {
-    name: "read_task_list",
-    description: "List tasks, optionally filtered. Fast.",
-    input_schema: {
-      type: "object" as const,
-      properties: {
-        status: {
-          type: "string",
-          enum: ["todo", "in_progress", "review", "blocked", "done"],
-        },
-        assignee: { type: "string" },
-      },
-    },
-  },
-  {
-    name: "read_team_roster",
-    description: "Read the team roster. Fast.",
-    input_schema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
-];
-
-async function dispatchAgentTool(
-  name: string,
-  input: Record<string, unknown>,
-  userId: string,
-): Promise<string> {
-  switch (name) {
-    case "schedule_task_extraction": {
-      const id = await enqueue(userId, "extract_tasks", { text: input.text });
-      // FIRE AND FORGET — start processing but don't await
-      processTask(id).catch(() => {});
-      return JSON.stringify({ queued: true, task_id: id });
-    }
-    case "schedule_progress_report": {
-      const id = await enqueue(userId, "progress_report", {});
-      processTask(id).catch(() => {});
-      return JSON.stringify({ queued: true, task_id: id });
-    }
-    case "read_task_summary": {
-      const all = await db.collection<Task>("tasks").get();
-      const tasks = all.docs.map((d) => d.data()!);
-      const today = new Date().toISOString().split("T")[0];
-      return JSON.stringify({
-        total: tasks.length,
-        by_status: {
-          todo: tasks.filter((t) => t.status === "todo").length,
-          in_progress: tasks.filter((t) => t.status === "in_progress").length,
-          review: tasks.filter((t) => t.status === "review").length,
-          blocked: tasks.filter((t) => t.status === "blocked").length,
-          done: tasks.filter((t) => t.status === "done").length,
-        },
-        overdue: tasks
-          .filter((t) => t.due_date && t.due_date < today && t.status !== "done")
-          .map((t) => t.title),
-      });
-    }
-    case "read_task_list": {
-      const all = await db.collection<Task>("tasks").get();
-      let tasks = all.docs.map((d) => ({ id: d.id, ...d.data()! }));
-      if (input.status) tasks = tasks.filter((t) => t.status === input.status);
-      if (input.assignee) tasks = tasks.filter((t) => t.assignee === input.assignee);
-      return JSON.stringify(tasks);
-    }
-    case "read_team_roster": {
-      const all = await db.collection("team").get();
-      return JSON.stringify(all.docs.map((d) => ({ id: d.id, ...d.data() })));
-    }
-    default:
-      return JSON.stringify({ error: "Unknown tool" });
-  }
-}
-
-export async function chat(
-  userMessage: string,
-  history: Anthropic.MessageParam[],
-  userId: string,
-): Promise<string> {
-  // Before each turn: check for completed background tasks since last message
+// Between-turns hook: check for completed background work owned by this user/session.
+// Returns a formatted block to prepend to the next user message, or null if nothing
+// finished. Marks every surfaced result as consumed so it only appears once.
+export async function getPendingResults(userId: string): Promise<string | null> {
   const completed = await getCompleted(userId);
-  let prefix = "";
-  if (completed.length > 0) {
-    prefix =
-      "[BACKGROUND RESULTS since last message]\n" +
-      completed
-        .map((t) => `- ${t.type}: ${JSON.stringify(t.result)}`)
-        .join("\n") +
-      "\n[END BACKGROUND RESULTS]\n\n";
-
-    for (const t of completed) await markConsumed(t.id!);
-  }
-
-  const enrichedMessage = prefix ? `${prefix}User message: ${userMessage}` : userMessage;
-  history.push({ role: "user", content: enrichedMessage });
-
-  let response = await client.messages.create({
-    model: MODEL,
-    max_tokens: 1024,
-    system: SYSTEM,
-    tools: agentTools,
-    messages: history,
-  });
-
-  while (response.stop_reason === "tool_use") {
-    const toolUse = response.content.find(
-      (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
-    )!;
-
-    const isSchedule = toolUse.name.startsWith("schedule_");
-    console.log(`  [${isSchedule ? "Queued" : "Reading"}: ${toolUse.name}]`);
-
-    const result = await dispatchAgentTool(
-      toolUse.name,
-      toolUse.input as Record<string, unknown>,
-      userId,
-    );
-
-    history.push({ role: "assistant", content: response.content });
-    history.push({
-      role: "user",
-      content: [{ type: "tool_result", tool_use_id: toolUse.id, content: result }],
-    });
-
-    response = await client.messages.create({
-      model: MODEL,
-      max_tokens: 1024,
-      system: SYSTEM,
-      tools: agentTools,
-      messages: history,
-    });
-  }
-
-  const text = response.content.find(
-    (b): b is Anthropic.TextBlock => b.type === "text",
-  );
-  history.push({ role: "assistant", content: response.content });
-  return text?.text ?? "";
+  if (completed.length === 0) return null;
+  const lines = completed
+    .map((t) => `- ${t.type}: ${JSON.stringify(t.result)}`)
+    .join("\n");
+  for (const t of completed) await markConsumed(t.id!);
+  return lines;
 }
+
+// --- Handlers ---
+
+export async function scheduleTaskExtraction(
+  input: { text: string },
+  userId: string,
+) {
+  const id = await enqueue(userId, "extract_tasks", { text: input.text });
+  const summary = await processTaskWithDeadline(id, RACE_DEADLINE_MS);
+  if (summary) return { done: true, task_id: id, summary };
+  return { queued: true, task_id: id };
+}
+
+export async function scheduleProgressReport(_input: {}, userId: string) {
+  const id = await enqueue(userId, "progress_report", {});
+  const summary = await processTaskWithDeadline(id, RACE_DEADLINE_MS);
+  if (summary) return { done: true, task_id: id, summary };
+  return { queued: true, task_id: id };
+}
+
+export async function scheduleRoadmapGeneration(
+  input: { brief: string; max_iterations?: number },
+  userId: string,
+) {
+  const id = await enqueue(userId, "generate_roadmap", { ...input });
+  processTask(id).catch(() => {}); // fire-and-forget
+  return { queued: true, task_id: id };
+}
+
+export async function readTaskSummary(_input: {}) {
+  const all = await db.collection<Task>("tasks").get();
+  const tasks = all.docs.map((d) => d.data()!);
+  const today = new Date().toISOString().split("T")[0];
+  return {
+    total: tasks.length,
+    by_status: {
+      todo: tasks.filter((t) => t.status === "todo").length,
+      in_progress: tasks.filter((t) => t.status === "in_progress").length,
+      review: tasks.filter((t) => t.status === "review").length,
+      blocked: tasks.filter((t) => t.status === "blocked").length,
+      done: tasks.filter((t) => t.status === "done").length,
+    },
+    overdue: tasks
+      .filter((t) => t.due_date && t.due_date < today && t.status !== "done")
+      .map((t) => t.title),
+  };
+}
+
+export async function readTaskList(input: { status?: string; assignee?: string }) {
+  const all = await db.collection<Task>("tasks").get();
+  let tasks = all.docs.map((d) => ({ id: d.id, ...d.data()! }));
+  if (input.status) tasks = tasks.filter((t) => t.status === input.status);
+  if (input.assignee) tasks = tasks.filter((t) => t.assignee === input.assignee);
+  return tasks;
+}
+
+export async function readTeamRoster(_input: {}) {
+  const all = await db.collection("team").get();
+  return all.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+// --- Tool schemas ---
+
+export const scheduleTaskExtractionTool: Anthropic.Tool = {
+  name: "schedule_task_extraction",
+  description:
+    "Queue a natural-language PM instruction for a background worker to parse and apply. " +
+    "Use this for bulk or multi-change instructions (e.g. 'mark X done, move Y to next " +
+    "sprint, add a bug for the 500s'). For a SINGLE precise task operation, use " +
+    "create_task / update_task / delete_task directly. " +
+    "Returns EITHER { done: true, task_id, summary } if the worker finished fast enough " +
+    "to race back in-turn — confirm the changes naturally using the summary — OR " +
+    "{ queued: true, task_id } if it's still running — reply 'on it — applying those " +
+    "updates now' and the user will see the result via a push notification shortly after.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      text: { type: "string", description: "The user's natural-language instruction" },
+    },
+    required: ["text"],
+  },
+};
+
+export const scheduleProgressReportTool: Anthropic.Tool = {
+  name: "schedule_progress_report",
+  description:
+    "Queue a progress report generation. Use for heavy aggregation requests " +
+    "('give me the full report', 'weekly summary for leadership'). For quick " +
+    "'what's blocked?' reads, use read_task_summary or list_tasks instead. " +
+    "Returns { done, task_id, summary } if it finished fast, or { queued, task_id } " +
+    "if still running — same shapes as schedule_task_extraction.",
+  input_schema: { type: "object" as const, properties: {} },
+};
+
+export const scheduleRoadmapGenerationTool: Anthropic.Tool = {
+  name: "schedule_roadmap_generation",
+  description:
+    "Fire-and-forget. Queue a multi-week project roadmap for a background worker to " +
+    "generate via extended thinking + evaluator loop. Returns INSTANTLY with a task ID; " +
+    "reply to the user with 'on it — drafting now' and do NOT wait. The worker saves the " +
+    "roadmap as a projects/{id} document and notifies on completion. Use this whenever " +
+    "the user asks for a project plan, multi-week roadmap, launch plan, MVP schedule, or " +
+    "a fresh initiative. Do NOT use for 1-2 week sprint allocation — that stays on " +
+    "plan_sprint.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      brief: {
+        type: "string",
+        description:
+          "The project brief: scope, team, constraints, launch target. Keep it dense — " +
+          "every fact informs a planning decision. Multi-line is fine.",
+      },
+      max_iterations: {
+        type: "number",
+        description:
+          "Maximum revision attempts before returning (default 3). The loop stops early " +
+          "if a revision passes all criteria.",
+      },
+    },
+    required: ["brief"],
+  },
+};
+
+export const readTaskSummaryTool: Anthropic.Tool = {
+  name: "read_task_summary",
+  description: "Read status counts and upcoming/overdue items. Fast.",
+  input_schema: { type: "object" as const, properties: {} },
+};
+
+export const readTaskListTool: Anthropic.Tool = {
+  name: "read_task_list",
+  description: "List tasks, optionally filtered by status or assignee. Fast.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      status: {
+        type: "string",
+        enum: ["todo", "in_progress", "review", "blocked", "done"],
+      },
+      assignee: { type: "string" },
+    },
+  },
+};
+
+export const readTeamRosterTool: Anthropic.Tool = {
+  name: "read_team_roster",
+  description: "Read the team roster. Fast.",
+  input_schema: { type: "object" as const, properties: {} },
+};
 ```
 
-### Step 4: See the async flow end-to-end
+Four design calls worth naming:
+
+- **No monolithic `chat()` function.** Project 8 is a capstone; it shouldn't reinvent the tool loop. The REPL and the batch demo both call `runTurn` from `shared/tool-loop.ts` — the same loop every project from Project 1 onward uses. The Project 8 module only exports the new tools + handlers + the between-turns hook.
+- **Schedule handlers take `userId`.** `scheduleTaskExtraction` and `scheduleProgressReport` need to tag their queue entries so `getCompleted(userId)` can find them later. The dispatcher binds `userId` via closure (same pattern Project 5's `planSprint` uses for `onPhase`).
+- **`getPendingResults` returns formatted prose, not structured data.** The only consumer is the REPL's string prefix; returning pre-formatted text keeps the consumer trivial and avoids duplicating the "format background results as bullets" logic at every call site.
+- **`getPendingResults` is the pull-side counterpart to `notify`.** Same source event (a worker finishing), two consumers, two formats. `notify` fires the moment the worker finishes — the human sees a one-line heads-up in the terminal. `getPendingResults` fires at the start of the next turn — Claude gets structured JSON it can reason about. Split channels for split audiences.
+
+### Step 5: The batch demo — `main.test.ts`
+
+Scripted 5-turn demo that makes the async pattern visible with deterministic timing. Watch turn 1 return instantly, the `setTimeout(4000)` pause simulate the user reading/typing, and turn 2 receive a `[BACKGROUND RESULTS]` prefix.
 
 ```typescript
-// project-8/main.ts
+// project-8/main.test.ts
 import Anthropic from "@anthropic-ai/sdk";
 import { db } from "../shared/store";
-import { chat } from "./agent";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import {
+  getPendingResults,
+  scheduleTaskExtraction,
+  scheduleProgressReport,
+  readTaskSummary,
+  readTaskList,
+  readTeamRoster,
+  scheduleTaskExtractionTool,
+  scheduleProgressReportTool,
+  readTaskSummaryTool,
+  readTaskListTool,
+  readTeamRosterTool,
+} from "./agent";
+
+const SYSTEM = `You are a project management assistant. You respond FAST and never make the
+user wait. You have two tool categories:
+
+FAST READS (synchronous): read_task_summary, read_task_list, read_team_roster.
+BACKGROUND SCHEDULES (fire-and-forget, return instantly): schedule_task_extraction,
+schedule_progress_report.
+
+Rules:
+- When the user describes work to log/update, call schedule_task_extraction IMMEDIATELY
+  and respond with "On it — applying those updates now." Do NOT wait.
+- When a user message begins with [BACKGROUND RESULTS ...], the worker has finished.
+  Reference the specific changes naturally ("closed out API rework, pushed OAuth to next
+  sprint") and answer whatever the user actually asked.
+- For quick questions, use read_* tools directly.
+- Be warm, specific, concise.`;
 
 async function main() {
-  const userId = "user-1";
+  const userId = "demo-user-1";
+
+  const tools = [
+    scheduleTaskExtractionTool,
+    scheduleProgressReportTool,
+    readTaskSummaryTool,
+    readTaskListTool,
+    readTeamRosterTool,
+  ];
+
+  const dispatcher: ToolDispatcher = async (name, input) => {
+    switch (name) {
+      case "schedule_task_extraction":
+        return scheduleTaskExtraction(input as { text: string }, userId);
+      case "schedule_progress_report":
+        return scheduleProgressReport(input, userId);
+      case "read_task_summary":
+        return readTaskSummary(input);
+      case "read_task_list":
+        return readTaskList(input as { status?: string; assignee?: string });
+      case "read_team_roster":
+        return readTeamRoster(input);
+      default:
+        throw new Error(`Unknown tool: ${name}`);
+    }
+  };
 
   // Seed team and a few tasks
   await db.collection("team").doc("alice").set({
@@ -4476,47 +4618,37 @@ async function main() {
 
   const history: Anthropic.MessageParam[] = [];
 
-  // --- Turn 1: bulk update via natural language ---
-  console.log("\n--- Turn 1 ---");
-  console.log(
-    "You: Log that we moved the OAuth callback to next sprint and marked the API rework as done",
-  );
-  let reply = await chat(
-    "Log that we moved the OAuth callback to next sprint and marked the API rework as done",
-    history,
-    userId,
-  );
-  console.log(`Bot: ${reply}`);
-  // Agent responded INSTANTLY — "On it" — worker is parsing in background
+  async function turn(label: string, userInput: string) {
+    console.log(`\n--- ${label} ---`);
+    console.log(`You: ${userInput}`);
+    const pending = await getPendingResults(userId);
+    const effective = pending
+      ? `[BACKGROUND RESULTS from scheduled work]:\n${pending}\n\n---\n\n${userInput}`
+      : userInput;
+    if (pending) console.log(`  [background results delivered]`);
+    const reply = await runTurn(effective, history, {
+      tools,
+      dispatcher,
+      system: SYSTEM,
+      onToolCall: (name) =>
+        console.log(`  [${name.startsWith("schedule_") ? "queued" : "reading"}: ${name}]`),
+    });
+    console.log(`Bot: ${reply}`);
+  }
 
+  await turn(
+    "Turn 1",
+    "Log that we moved the OAuth callback to next sprint and marked the API rework as done",
+  );
+  // Agent responded INSTANTLY — "On it" — worker is parsing in background
   await new Promise((r) => setTimeout(r, 4000));
 
-  // --- Turn 2: ask for status — agent sees completed background results ---
-  console.log("\n--- Turn 2 ---");
-  console.log("You: What's the current state?");
-  reply = await chat("What's the current state?", history, userId);
-  console.log(`Bot: ${reply}`);
-
-  // --- Turn 3: quick read — no background work needed ---
-  console.log("\n--- Turn 3 ---");
-  console.log("You: What's Alice working on right now?");
-  reply = await chat("What's Alice working on right now?", history, userId);
-  console.log(`Bot: ${reply}`);
-
-  // --- Turn 4: queue a progress report ---
-  console.log("\n--- Turn 4 ---");
-  console.log("You: Give me a progress summary I can send to Slack");
-  reply = await chat("Give me a progress summary I can send to Slack", history, userId);
-  console.log(`Bot: ${reply}`);
-
+  await turn("Turn 2", "What's the current state?");
+  await turn("Turn 3", "What's Alice working on right now?");
+  await turn("Turn 4", "Give me a progress summary I can send to Slack");
   await new Promise((r) => setTimeout(r, 3000));
+  await turn("Turn 5", "Did that report finish?");
 
-  console.log("\n--- Turn 5 ---");
-  console.log("You: Did that report finish?");
-  reply = await chat("Did that report finish?", history, userId);
-  console.log(`Bot: ${reply}`);
-
-  // Show final state
   console.log("\n--- Final database state ---");
   const tasks = await db.collection("tasks").get();
   tasks.docs.forEach((d) => {
@@ -4528,6 +4660,255 @@ async function main() {
 main();
 ```
 
+Two notes on how this differs from a naive demo:
+
+- The `turn()` helper is the exact three-step shape the REPL will use: `getPendingResults` → maybe prefix → `runTurn`. Extracting it makes the demo readable, but more importantly it guarantees the batch demo and REPL exercise the same code path.
+- The `setTimeout` pauses are there so the background worker actually has time to finish before the next turn. In the REPL they're not needed — the user typing takes longer than any worker.
+
+### Step 6: Compose async into the unified REPL — `main.ts`
+
+The batch demo proves the async flow works on a scripted script. Now fold it into the same REPL shape Projects 2–7 established. This is the capstone composition: Projects 1+2+3+4+5+6+7+8 all in one agent, with `CompactingChat` keeping the session alive and `getPendingResults` surfacing background work between turns.
+
+```typescript
+// project-8/main.ts
+import { createInterface } from "readline/promises";
+import { cursorTo, clearLine } from "node:readline";
+import { runTurn, type ToolDispatcher } from "../shared/tool-loop";
+import { tools as taskTools } from "../project-1/tools";
+import {
+  createTask,
+  getTask,
+  updateTask,
+  deleteTask,
+  listTasks,
+  addNoteToTask,
+} from "../project-1/tasks";
+import { classifyCot } from "../project-2/classifiers";
+import { SPECIALIST_PROMPTS } from "../project-2/categories";
+import { importTasksFromImage } from "../project-3/extract";
+import { importTasksFromImageTool } from "../project-3/tools";
+import {
+  memoryTools,
+  memoryRead,
+  memoryWrite,
+  memoryUpdate,
+  memoryDelete,
+} from "../project-4/memory";
+import { planSprint, planSprintTool } from "../project-5/planner";
+import { CompactingChat } from "../project-7/session";
+import {
+  getPendingResults,
+  scheduleTaskExtraction,
+  scheduleProgressReport,
+  scheduleRoadmapGeneration,
+  readTaskSummary,
+  readTaskList,
+  readTeamRoster,
+  scheduleTaskExtractionTool,
+  scheduleProgressReportTool,
+  scheduleRoadmapGenerationTool,
+  readTaskSummaryTool,
+  readTaskListTool,
+  readTeamRosterTool,
+} from "./agent";
+import { setNotifier } from "./notifier";
+
+const tools = [
+  ...taskTools,
+  importTasksFromImageTool,
+  ...memoryTools,
+  planSprintTool,
+  scheduleTaskExtractionTool,
+  scheduleProgressReportTool,
+  scheduleRoadmapGenerationTool,
+  readTaskSummaryTool,
+  readTaskListTool,
+  readTeamRosterTool,
+];
+
+const BASE_RULES = `IMPORTANT BEHAVIORS:
+- Always confirm what you did after making changes, including the task ID.
+- Convert relative dates ("Friday", "next week", "tomorrow") to absolute ISO dates
+  (YYYY-MM-DD) before calling tools. Today is ${new Date().toISOString().split("T")[0]}.
+- When listing tasks, format them clearly so the user can scan them quickly.
+- Never trust a task ID the user types verbatim. Task IDs are case-sensitive hex strings
+  and the underlying filesystem may silently treat mismatched case as the same file,
+  corrupting data. Always resolve the real ID first via get_task (by title) or list_tasks
+  before calling update_task, delete_task, or add_note_to_task. Only pass IDs returned
+  by a prior tool call — not IDs the user mentions in chat.
+- Format descriptions as one tight sentence — what the task is about, not how to do it.
+- Format notes as short skimmable lines with hyphen bullets ("- "). Never use markdown
+  headers (#) or bold/italic syntax — those render as literal characters.
+
+IMAGES:
+- If the user references a local image (photo, screenshot, whiteboard artifact, anything
+  ending in .png/.jpg/.jpeg/.gif/.webp), use import_tasks_from_image with that path.
+- Images are expected to live in ./images/. Pass just the filename — the handler looks
+  it up in ./images/ and fuzzy-matches close spellings. If the tool returns \`candidates\`
+  with no \`imported\` list, relay the list to the user and ask which one they meant.
+
+MEMORY (cross-session context):
+- On the FIRST turn of each run (when history is empty), call memory_read with no key to
+  see what you already know about this user's team, conventions, and preferences.
+- When you learn something durable, save it with memory_write. memory_write expects
+  content to be a JSON OBJECT — never a bare array, never a JSON-encoded string. Wrap
+  lists under a field. Standard keys and shapes:
+  * team_members — { members: [{ name, role, skills, current_focus }, ...] }
+  * project_conventions — { sprint_length, standup_time, definition_of_done, naming }
+  * user_preferences — { communication_style, report_format, tone }
+  * recurring_themes — { themes: ["auth work always slips past estimates", ...] }
+- When the user corrects you, use memory_update to merge only the changed fields.
+- DO NOT store task data in memory. Tasks live in the tasks collection.
+- Reference memories naturally.
+
+PLANNING — sprints vs. roadmaps:
+- plan_sprint is for SHORT cycles (1–3 weeks) that allocate existing backlog work to
+  existing team members. It reads tasks + team from the store itself; DO NOT paste that
+  data in. Use when the user says "sprint", "next cycle", "this week", "next two weeks".
+  Runs synchronously; preserve its output in your reply.
+- schedule_roadmap_generation is for MULTI-WEEK project plans built from a brief (new
+  initiative, MVP, launch). It does NOT read the backlog; it takes scope, team, and
+  constraints as natural language and produces a phased plan with milestones, critical
+  path, and risks via extended thinking + an evaluator-optimizer loop. The roadmap is
+  saved as a projects/{id} document by the worker. Use when the user says "roadmap",
+  "project plan", "MVP plan", "launch plan", "8-week plan", or describes a fresh
+  initiative. Fire-and-forget: returns instantly; reply "on it — drafting now" and do
+  NOT wait. The user will see a [notify] line when the worker finishes and the
+  [BACKGROUND RESULTS] prefix on their next turn.
+- If the ask is ambiguous ("plan our next big thing"), ask for a time horizon before
+  picking the tool.
+
+ASYNC WORK — fire-and-forget vs synchronous:
+- For BULK or natural-language mutations where the user describes many changes at once
+  ("mark auth done, move onboarding to next sprint, add a bug for the 500s"), use
+  schedule_task_extraction.
+- For SINGLE precise task operations (one create, one update, one delete), use the
+  Project 1 tools (create_task, update_task, delete_task, add_note_to_task). The user
+  sees the change this turn and gets the task ID in your confirmation.
+- For heavy aggregations (full progress reports, cross-team summaries), use
+  schedule_progress_report. Quick reads ("what's Alice doing?") stay on list_tasks or
+  read_task_list.
+- For long roadmap generation, use schedule_roadmap_generation (see PLANNING above).
+
+SCHEDULE TOOL RESPONSES — two possible shapes:
+- { done: true, task_id, summary }: the worker finished fast enough to race back this
+  turn. The result is real; confirm the changes directly using the summary ("Closed out
+  API rework, moved OAuth to next sprint, logged the signup bug"). Do NOT say "on it" —
+  it's already done.
+- { queued: true, task_id }: still running. Reply right away with "on it — applying
+  those updates now" (or "on it — drafting now" for roadmap). Do NOT wait. The user
+  will see a [notify] push when the worker finishes, and a [BACKGROUND RESULTS] prefix
+  on their next turn.
+- When a turn begins with "[BACKGROUND RESULTS from scheduled work]", that block is a
+  system-delivered summary of work that finished between the user's last message and
+  this one. Reference it naturally ("I've applied those updates — Alice's task is now
+  done, the onboarding task moved to next sprint") and then answer whatever the user
+  actually asked.`;
+
+async function main() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const chat = new CompactingChat();
+  const userId = chat.sessionId;
+
+  const dispatcher: ToolDispatcher = async (name, input) => {
+    const handlers: Record<string, (i: any) => Promise<unknown>> = {
+      create_task: createTask,
+      get_task: getTask,
+      update_task: updateTask,
+      delete_task: deleteTask,
+      list_tasks: listTasks,
+      add_note_to_task: addNoteToTask,
+      import_tasks_from_image: importTasksFromImage,
+      memory_read: memoryRead,
+      memory_write: memoryWrite,
+      memory_update: memoryUpdate,
+      memory_delete: memoryDelete,
+      plan_sprint: (i: any) =>
+        planSprint(i, {
+          onPhase: (phase, detail) => {
+            const label = detail ? `${phase}: ${detail}` : phase;
+            console.log(`     [plan_sprint] ${label}`);
+          },
+        }),
+      schedule_task_extraction: (i: any) => scheduleTaskExtraction(i, userId),
+      schedule_progress_report: (i: any) => scheduleProgressReport(i, userId),
+      schedule_roadmap_generation: (i: any) => scheduleRoadmapGeneration(i, userId),
+      read_task_summary: readTaskSummary,
+      read_task_list: readTaskList,
+      read_team_roster: readTeamRoster,
+    };
+    const handler = handlers[name];
+    if (!handler) throw new Error(`Unknown tool: ${name}`);
+    return handler(input);
+  };
+
+  function buildSystem(category: string): string {
+    const specialist =
+      SPECIALIST_PROMPTS[category.toLowerCase()] ??
+      SPECIALIST_PROMPTS["general chat"];
+    // BASE_RULES first so tool routing (async vs sync) takes precedence over
+    // the Project 2 specialist prompts, which predate the schedule_* tools and
+    // imperatively push Claude toward the per-task sync tools.
+    return `${BASE_RULES}\n\n${specialist}`;
+  }
+
+  setNotifier((_uid, message) => {
+    cursorTo(process.stdout, 0);
+    clearLine(process.stdout, 0);
+    console.log(`  [notify] ${message}`);
+    process.stdout.write("You: ");
+  });
+
+  console.log(
+    `PM Agent — projects 1+2+3+4+5+6+7+8 (session: ${chat.sessionId}, type 'quit' to exit)\n`,
+  );
+
+  while (true) {
+    const input = await rl.question("You: ");
+    if (input.toLowerCase() === "quit") break;
+
+    // 1. Check for completed background work (Project 8)
+    const pending = await getPendingResults(userId);
+    let effectiveInput = input;
+    if (pending) {
+      console.log(`  [background results delivered]`);
+      effectiveInput = `[BACKGROUND RESULTS from scheduled work]:\n${pending}\n\n---\n\n${input}`;
+    }
+
+    // 2. Maybe compact (Project 7)
+    const compacted = await chat.maybeCompact();
+    if (compacted) {
+      console.log(
+        `  [compacted: ${chat.messages.length} msgs kept, summary saved]`,
+      );
+    }
+
+    // 3. Classify (Project 2)
+    const category = await classifyCot(input);
+    console.log(`  [routed -> ${category.toLowerCase()}]`);
+
+    // 4. Run the turn (Project 1's shared tool loop)
+    const reply = await runTurn(effectiveInput, chat.messages, {
+      tools,
+      dispatcher,
+      system: buildSystem(category),
+      onToolCall: (name, args) =>
+        console.log(`  -> ${name}(${JSON.stringify(args)})`),
+    });
+
+    // 5. Persist session (Project 7)
+    await chat.save();
+    console.log(`Bot: ${reply}\n`);
+  }
+
+  rl.close();
+}
+
+main();
+```
+
+The interesting design call is that Project 8 doesn't change `runTurn` or introduce any new loop primitive. The between-turns hook (`getPendingResults`) runs BEFORE `runTurn` just like compaction (`chat.maybeCompact`) runs before `runTurn`. Both mutate the same `chat.messages` array that `runTurn` then grows further. The per-turn shape is five simple steps, one per project: **check completed (8) → maybe compact (7) → classify (2) → run turn (1's shared loop, with tools from 1/3/4/5/6/8) → save session (7)**. That's the whole capstone.
+
 ### The flow visualized
 
 ```
@@ -4536,11 +4917,11 @@ Turn 1:
   Agent: calls schedule_task_extraction → returns { queued: true } INSTANTLY
   Agent: "On it — applying those updates now!"   ← user sees this immediately
   Background: [Haiku parses → updates both task docs → marks queue 'done']
+           → notify("Applied 2 task updates — review?")   ← user sees this too, moments later
 
 Turn 2:
-  Agent: checks getCompleted() → finds worker result
-  Agent: injects [BACKGROUND RESULTS] into the turn
-  User: "What's the current state?"
+  REPL:  getPendingResults() → finds worker result, injects [BACKGROUND RESULTS]
+  User:  "What's the current state?"
   Agent: calls read_task_summary → gets current DB state
   Agent: "Just closed out API rework and pushed OAuth to next sprint.
           Alice has only Login page left in this sprint. Nice clean-up."
@@ -4549,45 +4930,81 @@ Turn 2:
 ### What to notice
 
 1. `schedule_*` tools return `{ queued: true }` instantly — no waiting for Claude to parse, no multiple round-trips
-2. `processTask(id).catch(() => {})` is the fire-and-forget idiom — `.catch` prevents unhandled-rejection warnings without awaiting
-3. On the NEXT turn, `getCompleted()` surfaces anything that finished while the user was typing or reading
+2. Two dispatch shapes: `processTask(id).catch(() => {})` is the pure fire-and-forget idiom (used by roadmap — always slow), while `processTaskWithDeadline(id, 800)` races the worker against a deadline so fast work (<800ms) returns in-turn as `{ done: true, summary }` and the race loser falls back to queued + notify. Same worker code path, caller picks the UX
+3. On the NEXT turn, `getPendingResults()` surfaces anything that finished while the user was typing or reading
 4. The `[BACKGROUND RESULTS]` prefix is how the agent learns about its own past work — clean separation
-5. Haiku does the parsing (cheap + fast), Sonnet handles the conversation (better quality) — right tool for each job
+5. Right model for each job, and "heavy" always runs in a worker: Haiku parses PM instructions in the extract-tasks worker (cheap + fast), Sonnet with extended thinking generates + evaluates roadmaps inside the roadmap worker (high quality, high latency), Sonnet handles the conversation up front (fast + responsive). The expensive calls never block the turn
 6. All state lives in Firestore — the agent is stateless, the database is the source of truth
 7. `read_*` tools are synchronous because they're just document fetches — fast enough to block on
-
-### The key architecture insight
-
-The main agent has two types of tools:
-- **`schedule_*` tools** — fire-and-forget. Return instantly. Worker writes results to Firestore.
-- **`read_*` tools** — synchronous Firestore reads. Fast because it's just a document fetch.
-
-The agent NEVER waits for Claude to process bulk operations. It queues the work and moves on. This is what makes it feel instant to the user.
+8. The REPL uses `chat.sessionId` as the `userId` — Project 7 already mints a stable ID per session; Project 8 reuses it for queue ownership. Zero new state.
+9. `main.ts` now composes 1+2+3+4+5+6+7+8: CRUD, classifier, image import, memory, sprint planning, roadmap generation, compaction/session, plus async fire-and-forget. The per-turn loop is five steps, each from one project.
+10. The notifier is the push-side UX counterpart to `getPendingResults`. Workers announce themselves the moment they finish — the human sees a one-line heads-up in the terminal; `getPendingResults` fires on the next turn and feeds Claude structured JSON. Split channels for split audiences, same source event. The REPL swaps in a `cursorTo` + `clearLine` + redraw-prompt version so a notification landing mid-typing doesn't scramble the readline.
 
 ### Run this right now
 
-Run `project-8/main.ts`. Watch the timing on turn 1:
+Project 8 ships two entry points, like Projects 2–7.
+
+**1. Async batch demo** — `npx ts-node project-8/main.test.ts`
+
+Seeds a team (Alice, Bob) and three tasks, then runs a scripted 5-turn flow with deterministic timing. Watch the response on turn 1 appear under a second:
 
 ```
 --- Turn 1 ---
 You: Log that we moved the OAuth callback to next sprint and marked the API rework as done
-  [Queued: schedule_task_extraction]
+  [queued: schedule_task_extraction]
 Bot: On it — applying those updates now.
+  [notify → demo-user-1] Applied 2 task updates — review?
 ```
 
-The `Bot:` reply appears in well under a second. No parsing, no database writes, no waiting. The prompt returns. Then `setTimeout(4000)` runs — that's simulating the user typing their next message while the background worker actually does the parsing.
+Then a `setTimeout(4000)` pause — the background worker uses that time to parse and, on completion, `notify` pushes the one-line heads-up you see above. Turn 2 sees:
 
-Turn 2 asks "What's the current state?" — and the response references the specific completed changes ("closed out API rework, pushed OAuth to next sprint") because `getCompleted()` surfaced the worker's result as a `[BACKGROUND RESULTS]` prefix.
+```
+--- Turn 2 ---
+You: What's the current state?
+  [background results delivered]
+  [reading: read_task_summary]
+Bot: Just closed out API rework and pushed OAuth to next sprint. Alice has only Login page left...
+```
 
-**New vs. Project 7:** Projects 1-7 all made you wait. Every tool call, every classification, every specialist query ran while the user sat idle. Now the agent responds **instantly** to bulk/complex requests, parses and writes in the background, and references completed work on the next turn. That's the difference between "chatty tool" and "assistant that feels like it's working alongside you."
+Two signals, two audiences: the `[notify → …]` line is `notify` telling the human the worker just finished; the `[background results delivered]` line is `getPendingResults` handing Claude the structured result on the next turn. The specific changes in the reply come from the worker's parsing, not from the conversation history.
 
-What's still missing to match the top-of-document conversation: **memory across sessions** (Project 4's `memory.ts`) and **compaction for long conversations** (Project 7's `CompactingChat`). Drop those two modules into `project-8/agent.ts` and you have the full composed app.
+**2. The unified PM agent** — `npx ts-node project-8/main.ts`
+
+Projects 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 in one REPL. Everything you had in Project 7, plus the async tools from Project 8. The startup banner prints the session ID, which is also the `userId` the queue uses. Try a sequence that mixes sync and async work:
+
+```
+PM Agent — projects 1+2+3+4+5+6+7+8 (session: a1b2c3d4, type 'quit' to exit)
+
+You: I'm Alex, PM of Project Phoenix. Alice (backend), Bob (frontend).
+  [routed -> general chat]
+  -> memory_write({"key":"team_members",...})
+
+You: Add a critical task: implement the OAuth callback handler for Alice
+  [routed -> task creation]
+  -> create_task({"title":"Implement OAuth callback handler","assignee":"alice","priority":"critical"})
+
+You: Log that Alice finished the API rework, Bob pushed login page to review, and add a bug for intermittent 500s on signup
+  [routed -> status update]
+  -> schedule_task_extraction({"text":"Alice finished API rework..."})
+Bot: On it — applying those updates now.
+  [notify] Applied 3 task updates — review?
+
+You: What's Alice's current workload?
+  [background results delivered]
+  [routed -> progress query]
+  -> read_task_list({"assignee":"alice"})
+Bot: I've applied those updates — API rework is done, signup bug logged. Alice currently has
+     the OAuth callback (critical) and the signup bug (medium) ...
+```
+
+Turn 3 schedules bulk work and returns instantly. Turn 4 sees the completed work via the `[background results delivered]` line AND answers the user's actual question ("what's Alice's workload?") using `read_task_list`. That's the composition: async work happens in the background, sync work happens in the turn, compaction keeps the whole session coherent, and every tool from Projects 1–8 is available.
+
+**New vs. Project 7:** Project 7 added infrastructure so conversations don't fall off the context cliff — you could talk forever without hitting a token wall. Project 8 adds concurrency so conversations don't have to wait for heavy work — you can ask for bulk updates or full reports and the agent responds instantly. Together they make the assistant feel genuinely continuous *and* responsive. That's the capstone: a PM assistant you could actually use across a whole workday without the medium ever getting in the way.
 
 ### Stretch goals
 
-- Add a `schedule_roadmap_generation` worker that uses Project 6's extended thinking in the background
-- Add a notification layer: when a worker finishes, push a message to the user ("Reorganized 8 tasks — review?")
-- Handle task failures gracefully: if extraction fails, queue a clarification question
+- Persist notifications as a queue so you can reconnect to a session and replay the pushes the user missed
+- Handle task failures gracefully: if extraction fails, queue a clarification question (and include a failure-flavored notification)
 - Priority queue: critical schedule items jump ahead of background reports
 - Retry with exponential backoff on failure
 

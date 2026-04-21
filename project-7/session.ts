@@ -33,6 +33,8 @@ export class CompactingChat {
   private summaryTrigger: number;
   private keepRecent: number;
   private summaryPromise: Promise<string> | null = null;
+  private onSummaryStart?: (stats: SessionStats) => void;
+  private onCompact?: (stats: SessionStats) => void;
 
   constructor(
     opts: {
@@ -40,12 +42,16 @@ export class CompactingChat {
       summaryTrigger?: number;
       keepRecent?: number;
       sessionId?: string;
+      onSummaryStart?: (stats: SessionStats) => void;
+      onCompact?: (stats: SessionStats) => void;
     } = {},
   ) {
     this.sessionId = opts.sessionId ?? randomUUID().slice(0, 8);
     this.compactAt = opts.compactAt ?? 16000;
     this.summaryTrigger = opts.summaryTrigger ?? Math.floor(this.compactAt / 2);
     this.keepRecent = opts.keepRecent ?? 4;
+    this.onSummaryStart = opts.onSummaryStart;
+    this.onCompact = opts.onCompact;
   }
 
   stats(): SessionStats {
@@ -85,6 +91,7 @@ export class CompactingChat {
   triggerBackgroundSummary(): void {
     if (this.summaryPromise) return;
     const snapshot = [...this.messages];
+    this.onSummaryStart?.(this.stats());
     this.summaryPromise = this.buildSummary(snapshot).then((s) => {
       this.summary = s;
       return s;
@@ -125,6 +132,7 @@ export class CompactingChat {
     this.compactions += 1;
     this.summaryPromise = null;
     await this.save();
+    this.onCompact?.(this.stats());
     return true;
   }
 
@@ -132,9 +140,35 @@ export class CompactingChat {
     await db.collection("sessions").doc(this.sessionId).set({
       summary: this.summary,
       compactions: this.compactions,
+      messages: this.messages,
       message_count: this.messages.length,
       updated_at: new Date().toISOString(),
     });
+  }
+
+  static async load(
+    opts: {
+      compactAt?: number;
+      summaryTrigger?: number;
+      keepRecent?: number;
+      sessionId?: string;
+      onSummaryStart?: (stats: SessionStats) => void;
+      onCompact?: (stats: SessionStats) => void;
+    } = {},
+  ): Promise<CompactingChat> {
+    const chat = new CompactingChat(opts);
+    const snap = await db.collection("sessions").doc(chat.sessionId).get();
+    if (snap.exists) {
+      const data = snap.data() as {
+        messages?: Anthropic.MessageParam[];
+        summary?: string | null;
+        compactions?: number;
+      };
+      chat.messages = data.messages ?? [];
+      chat.summary = data.summary ?? null;
+      chat.compactions = data.compactions ?? 0;
+    }
+    return chat;
   }
 
   // Batch-demo convenience: one tool-less Claude turn against this session's messages.
