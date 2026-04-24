@@ -1,5 +1,31 @@
-node_modules
-.DS_Store
-*.log
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Runtime state (local Firestore-style store + whiteboard photos)
 data/
 images/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+
+# Caches
+.eslintcache
+.cache/
+coverage/

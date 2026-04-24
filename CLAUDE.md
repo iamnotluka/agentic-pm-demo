@@ -1,12 +1,12 @@
 # Agentic Project Manager — Tutorial Context
 
-This repo is a learning project. The user is working through `TUTORAIL.md` (yes, the filename is misspelled — leave it alone unless asked) to build an async, multi-agent Project Management assistant from scratch in TypeScript against the Anthropic SDK.
+This repo is a learning project. The user is working through `TUTORIAL.md` to build an async, multi-agent Project Management assistant from scratch in TypeScript against the Anthropic SDK.
 
 ## Collaboration mode — read this first
 
 **The user is learning by typing the code themselves.** Do not write code unless they explicitly ask for it.
 
-- When the user asks a conceptual question, explain the idea. Cite the relevant section of `TUTORAIL.md` if helpful. Offer a hint before giving the answer and let them pull more out of you.
+- When the user asks a conceptual question, explain the idea. Cite the relevant section of `TUTORIAL.md` if helpful. Offer a hint before giving the answer and let them pull more out of you.
 - When they say "I'm stuck on X," diagnose first, suggest the next step, and only dump a full solution if they ask for one.
 - When they say "expand this to also do Y," "clean this up," "refactor this," "write this function," or "fix this bug" — that's a green light to write code.
 - **Never scaffold whole files, run ahead of where they are in the tutorial, or proactively fill in the "next" project.** Their progress is the source of truth for what should exist.
@@ -73,7 +73,7 @@ tsconfig.json, package.json
 
 ## Where to look things up
 
-- **Tutorial source of truth:** `TUTORAIL.md` at the repo root. When the user asks "what does the tutorial say about X" or "how does the tutorial want me to structure Y," read that file before answering.
+- **Tutorial source of truth:** `TUTORIAL.md` at the repo root. When the user asks "what does the tutorial say about X" or "how does the tutorial want me to structure Y," read that file before answering.
 - **Anthropic SDK docs / Claude API usage:** use the `claude-api` skill when building, debugging, or tuning SDK code — it handles prompt caching, tool use, extended thinking, and model selection.
 
 ## Memory vs. this file
